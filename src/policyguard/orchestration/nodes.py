@@ -456,7 +456,8 @@ def route_after_verification(state: GraphState) -> str:
         return "end"
     if state["needs_human_review"]:
         return "escalate_to_human"
-    return "generate"
+    # Route key (not a node name): labels the retry edge in the rendered graph diagram.
+    return "retry_with_feedback"
 
 
 def _apply_human_decision(decision: dict) -> dict:

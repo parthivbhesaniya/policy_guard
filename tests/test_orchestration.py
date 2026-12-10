@@ -206,7 +206,7 @@ def test_route_after_verification_needs_review_escalates():
 
 def test_route_after_verification_retries_when_not_grounded_and_not_exhausted():
     state = {"grounded": False, "needs_human_review": False}
-    assert nodes.route_after_verification(state) == "generate"
+    assert nodes.route_after_verification(state) == "retry_with_feedback"
 
 
 def test_cannot_answer_returns_standard_message():

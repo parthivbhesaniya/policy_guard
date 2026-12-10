@@ -78,7 +78,7 @@ def build_graph(
     graph.add_conditional_edges(
         "verify_answer",
         nodes.route_after_verification,
-        {"generate": "generate", "end": END, "escalate_to_human": "escalate_to_human"},
+        {"retry_with_feedback": "generate", "end": END, "escalate_to_human": "escalate_to_human"},
     )
     graph.add_edge("cannot_answer", END)
     graph.add_edge("escalate_to_human", END)
