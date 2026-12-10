@@ -20,9 +20,10 @@ here assumes chroma_db/ or prior conversation state survives a restart.
 from __future__ import annotations
 
 import os
-import queue
-import threading
+import re
+import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 import streamlit as st
@@ -42,6 +43,7 @@ from policyguard import observability
 from policyguard.ingestion.ingest import ingest as ingest_policies
 from policyguard.ingestion.vectorstore import PolicyVectorStore
 from policyguard.orchestration.graph import build_graph, initial_state
+from policyguard.orchestration.streaming import StageEvent, stream_graph
 from policyguard.retrieval.reranker import CohereReranker
 from policyguard.ui.errors import friendly_error_message
 
@@ -50,16 +52,7 @@ PERSIST_DIR = REPO_ROOT / "chroma_db"
 POLICIES_DIR = REPO_ROOT / "data" / "policies"
 
 MAX_HISTORY_TURNS = 6
-
-_STAGE_LABELS = {
-    "rewrite_query": "Searching policy documents...",
-    "handle_greeting": "Responding...",
-    "handle_out_of_scope": "Responding...",
-    "handle_clarification": "Responding...",
-    "retrieve": "Evaluating excerpt relevance...",
-    "grade_documents": "Generating answer...",
-    "generate": "Verifying citations & groundedness...",
-}
+TYPE_OUT_SECONDS = 1.5
 
 
 @st.cache_resource(show_spinner="Setting up PolicyGuard (this only happens once per restart)...")
@@ -167,83 +160,57 @@ def _result_to_dict(result: dict, thread_id: str) -> dict:
     }
 
 
+def _type_out(text: str) -> Iterator[str]:
+    """Reveals an already-verified answer word by word, purely for feel. Capped at about
+    TYPE_OUT_SECONDS in total so a long answer doesn't take noticeably longer to read."""
+    words = re.split(r"(\s+)", text)
+    delay = min(0.02, TYPE_OUT_SECONDS / max(len(words), 1))
+    for word in words:
+        yield word
+        time.sleep(delay)
+
+
 def ask(question: str) -> None:
     thread_id = str(uuid.uuid4())
-    token_queue: queue.Queue = queue.Queue()
-    config = observability.run_config("ui", thread_id, token_queue=token_queue)
+    config = observability.run_config("ui", thread_id)
     init_state = initial_state(question, history=_history_payload())
 
     status_box = st.status("Analyzing question...", expanded=True)
     message_placeholder = st.empty()
 
-    result_holder: dict = {}
-    error_holder: dict = {}
-
-    def run_pipeline():
-        try:
-            for update in graph.stream(init_state, config=config, stream_mode="updates"):
-                node_name = list(update.keys())[0]
-                token_queue.put({"type": "stage", "node": node_name})
-            final_state = graph.get_state(config)
-            if final_state.next:
-                snapshot = final_state.tasks[0].interrupts[0].value
-                result_holder["res"] = {"__interrupt__": [{"value": snapshot}]}
+    # Only progress labels are shown while the graph runs. Answer text appears once the graph
+    # has finished, so a draft that fails verification (and gets revised) is never displayed.
+    result: dict = {}
+    try:
+        for event in stream_graph(graph, init_state, config):
+            if isinstance(event, StageEvent):
+                status_box.update(label=event.label, state="running")
             else:
-                result_holder["res"] = final_state.values
-        except Exception as exc:
-            error_holder["error"] = exc
-        finally:
-            token_queue.put(None)
-
-    worker = threading.Thread(target=run_pipeline)
-    worker.start()
-
-    full_text = ""
-    while True:
-        item = token_queue.get()
-        if item is None:
-            break
-        if isinstance(item, str):
-            full_text += item
-            message_placeholder.markdown(full_text + "▌")
-        elif isinstance(item, dict) and item.get("type") == "stage":
-            label = _STAGE_LABELS.get(item["node"])
-            if label:
-                status_box.update(label=label, state="running")
-
-    worker.join()
-
-    if "error" in error_holder:
+                result = event.result
+    except Exception as exc:
         status_box.update(label="Error", state="error")
         # Stored in history (not just st.error'd) so it survives the st.rerun() after ask().
-        message = friendly_error_message(error_holder["error"])
+        message = friendly_error_message(exc)
         st.session_state.history.append({"question": question, "response": {"status": "error", "answer": message}})
         return
 
-    status_box.update(label="Complete", state="complete", expanded=False)
-    observability.record_outcome(config["run_id"], result_holder.get("res", {}))
-    final_data = _result_to_dict(result_holder.get("res", {}), thread_id)
+    observability.record_outcome(config["run_id"], result)
+    final_data = _result_to_dict(result, thread_id)
     final_data["run_id"] = config["run_id"]
-    message_placeholder.markdown(final_data.get("answer") or full_text or "*(no answer)*")
-
-    citations = final_data.get("citations") or []
-    if citations:
-        st.caption("Sources: " + ", ".join(f"{c['doc_id']} · {c['section']}" for c in citations))
-
-    invalid = final_data.get("invalid_citations") or []
-    if invalid:
-        st.warning(
-            "Model cited sources not present in the retrieved context: "
-            + ", ".join(f"{c['doc_id']} · {c['section']}" for c in invalid)
-        )
-
-    if final_data.get("status") == "cannot_answer":
-        st.info("No relevant policy documents were found for this question.")
 
     if final_data["status"] == "needs_review":
+        # Unverified: not typed out as an answer. After the rerun it's shown in the review box,
+        # labelled as a draft pending human review.
+        status_box.update(label="Needs human review", state="complete", expanded=False)
         st.session_state.pending = {"thread_id": final_data["thread_id"], "question": question, "response": final_data}
-    else:
-        st.session_state.history.append({"question": question, "response": final_data})
+        return
+
+    status_box.update(label="Complete", state="complete", expanded=False)
+    with message_placeholder.container():
+        st.write_stream(_type_out(final_data.get("answer") or "*(no answer)*"))
+    # The full response (sources, warnings, feedback buttons) is drawn from history after the
+    # st.rerun() that follows ask().
+    st.session_state.history.append({"question": question, "response": final_data})
 
 
 def resolve(action: str, answer: str | None = None) -> None:

@@ -19,8 +19,6 @@ event loop.
 from __future__ import annotations
 
 import json
-import queue
-import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -42,6 +40,7 @@ from policyguard.api.schemas import (
 )
 from policyguard.ingestion.vectorstore import PolicyVectorStore
 from policyguard.orchestration.graph import build_graph, initial_state
+from policyguard.orchestration.streaming import StageEvent, stream_graph
 from policyguard.retrieval.reranker import CohereReranker
 
 PERSIST_DIR = Path("./chroma_db")
@@ -113,63 +112,32 @@ def ask_stream(request: AskRequest) -> StreamingResponse:
     init_state = initial_state(request.question, history=history)
 
     def event_generator():
-        token_queue: queue.Queue = queue.Queue()
-        stream_config = observability.run_config("api", thread_id, token_queue=token_queue)
-        result_holder: dict = {}
-        error_holder: dict = {}
+        def sse(event: dict) -> str:
+            return f"data: {json.dumps(event)}\n\n"
 
-        def run_pipeline():
-            try:
-                for update in app.state.graph.stream(init_state, config=stream_config, stream_mode="updates"):
-                    node_name = list(update.keys())[0]
-                    token_queue.put({"type": "stage", "node": node_name})
+        config = observability.run_config("api", thread_id)
+        yield sse({"type": "status", "content": "Analyzing question..."})
 
-                final_state = app.state.graph.get_state(stream_config)
-                if final_state.next:
-                    snapshot = final_state.tasks[0].interrupts[0].value
-                    result_holder["res"] = {"__interrupt__": [{"value": snapshot}]}
+        # No answer text is sent while the graph runs -- drafts can still fail verification
+        # and be revised. Progress goes out as `status` events; the answer only after the end.
+        result: dict = {}
+        try:
+            for event in stream_graph(app.state.graph, init_state, config):
+                if isinstance(event, StageEvent):
+                    yield sse({"type": "status", "content": event.label})
                 else:
-                    result_holder["res"] = final_state.values
-            except Exception as exc:
-                error_holder["error"] = str(exc)
-            finally:
-                token_queue.put(None)
-
-        worker = threading.Thread(target=run_pipeline)
-        worker.start()
-
-        yield f"data: {json.dumps({'type': 'status', 'content': 'Analyzing question...'})}\n\n"
-
-        while True:
-            item = token_queue.get()
-            if item is None:
-                break
-
-            if isinstance(item, str):
-                yield f"data: {json.dumps({'type': 'token', 'content': item})}\n\n"
-            elif isinstance(item, dict) and item.get("type") == "stage":
-                node = item["node"]
-                if node == "rewrite_query":
-                    yield f"data: {json.dumps({'type': 'status', 'content': 'Searching policy documents...'})}\n\n"
-                elif node in ("handle_greeting", "handle_out_of_scope", "handle_clarification"):
-                    yield f"data: {json.dumps({'type': 'status', 'content': 'Responding...'})}\n\n"
-                elif node == "retrieve":
-                    yield f"data: {json.dumps({'type': 'status', 'content': 'Evaluating excerpt relevance...'})}\n\n"
-                elif node == "grade_documents":
-                    yield f"data: {json.dumps({'type': 'status', 'content': 'Generating answer...'})}\n\n"
-                elif node == "generate":
-                    yield f"data: {json.dumps({'type': 'status', 'content': 'Verifying citations & groundedness...'})}\n\n"
-
-        worker.join()
-
-        if "error" in error_holder:
-            yield f"data: {json.dumps({'type': 'error', 'content': error_holder['error']})}\n\n"
+                    result = event.result
+        except Exception as exc:
+            yield sse({"type": "error", "content": str(exc)})
             return
 
-        final_res = result_holder.get("res", {})
-        observability.record_outcome(stream_config["run_id"], final_res)
-        response_obj = _to_response(final_res, thread_id)
-        yield f"data: {json.dumps({'type': 'final', 'data': response_obj.model_dump()})}\n\n"
+        observability.record_outcome(config["run_id"], result)
+        response_obj = _to_response(result, thread_id)
+        # The finished answer goes out as one `token` event, so clients that build the answer
+        # from tokens keep working. A needs_review draft is unverified, so it's only in `final`.
+        if response_obj.status != "needs_review" and response_obj.answer:
+            yield sse({"type": "token", "content": response_obj.answer})
+        yield sse({"type": "final", "data": response_obj.model_dump()})
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

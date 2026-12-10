@@ -21,7 +21,6 @@ import re
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 from pydantic import BaseModel, ValidationError
 
@@ -224,7 +223,7 @@ def route_after_rewrite(state: GraphState) -> str:
     return classify_intent(query)
 
 
-def handle_greeting(state: GraphState, config: RunnableConfig | None = None) -> dict:
+def handle_greeting(state: GraphState) -> dict:
     name = extract_name_introduction(state["question"])
     if name:
         answer_text = (
@@ -236,9 +235,6 @@ def handle_greeting(state: GraphState, config: RunnableConfig | None = None) -> 
             "Hello! I am PolicyGuard, your assistant for company HR and IT policy questions. "
             "How can I help you today?"
         )
-    token_queue = (config or {}).get("configurable", {}).get("token_queue")
-    if token_queue is not None:
-        token_queue.put(answer_text)
     return {
         "answer": answer_text,
         "citations": [],
@@ -247,15 +243,12 @@ def handle_greeting(state: GraphState, config: RunnableConfig | None = None) -> 
     }
 
 
-def handle_out_of_scope(state: GraphState, config: RunnableConfig | None = None) -> dict:
+def handle_out_of_scope(state: GraphState) -> dict:
     answer_text = (
         "I am PolicyGuard, an AI assistant specialized in company HR and IT policies. "
         "I cannot assist with general knowledge, trivia, or off-topic queries. "
         "Please ask a question related to company policies (e.g. Annual Leave, WFH, IT Security, or Expenses)."
     )
-    token_queue = (config or {}).get("configurable", {}).get("token_queue")
-    if token_queue is not None:
-        token_queue.put(answer_text)
     return {
         "answer": answer_text,
         "citations": [],
@@ -264,7 +257,7 @@ def handle_out_of_scope(state: GraphState, config: RunnableConfig | None = None)
     }
 
 
-def handle_clarification(state: GraphState, config: RunnableConfig | None = None) -> dict:
+def handle_clarification(state: GraphState) -> dict:
     answer_text = (
         "Your question is very broad. Could you please specify which policy area you are interested in?\n\n"
         "For example:\n"
@@ -273,9 +266,6 @@ def handle_clarification(state: GraphState, config: RunnableConfig | None = None
         "- **IT Security & Asset Management**\n"
         "- **Expense Reimbursement & Travel**"
     )
-    token_queue = (config or {}).get("configurable", {}).get("token_queue")
-    if token_queue is not None:
-        token_queue.put(answer_text)
     return {
         "answer": answer_text,
         "citations": [],
@@ -383,25 +373,16 @@ def build_revision_note(previous_answer: str, feedback: list[str]) -> str:
     )
 
 
-def generate(state: GraphState, llm: BaseChatModel, config: RunnableConfig | None = None) -> dict:
+def generate(state: GraphState, llm: BaseChatModel) -> dict:
     context_blocks = [_block_from_dict(d) for d in state["graded_documents"]]
     user_prompt = build_user_prompt(state["rewritten_query"], context_blocks)
     # On a retry, `answer` still holds the draft that just failed verification -- show it to
     # the model along with what was wrong, so it revises that draft rather than re-rolling.
     if state.get("retry_count", 0) > 0:
         user_prompt += "\n\n" + build_revision_note(state["answer"], state.get("verifier_feedback", []))
-    messages = [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=user_prompt)]
-
-    token_queue = (config or {}).get("configurable", {}).get("token_queue")
-    if token_queue is not None:
-        chunks = []
-        for chunk in llm.stream(messages):
-            text = chunk.content if isinstance(chunk.content, str) else str(chunk.content)
-            chunks.append(text)
-            token_queue.put(text)
-        answer_text = "".join(chunks)
-    else:
-        answer_text = _invoke_text(llm, SYSTEM_PROMPT, user_prompt)
+    # Not streamed to the user: this draft may still fail verify_answer. Front ends show only
+    # the final, verified answer (see policyguard.orchestration.streaming).
+    answer_text = _invoke_text(llm, SYSTEM_PROMPT, user_prompt)
 
     available = {(b.doc_id, b.section) for b in context_blocks}
     valid, invalid = validate_citations(parse_citations(answer_text), available)

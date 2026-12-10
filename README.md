@@ -77,14 +77,16 @@ LangGraph `StateGraph`:
   still has to come from retrieved policy text.
 - **A hallucination check that acts.** A second LLM pass verifies the answer is supported; if
   not, the graph regenerates with the specific failures fed back (bounded retries), and a
-  verifier reply that can't be parsed counts as a failure, never a pass.
+  verifier reply that can't be parsed counts as a failure, never a pass. Users only ever see
+  a checked answer: while the graph runs, the UI and `/ask/stream` show progress steps
+  (including "revising" on a retry), never a draft that might still be rejected.
 - **Real human-in-the-loop.** Exhausted retries pause the graph via LangGraph `interrupt()` and
   persist state to SQLite under a `thread_id`; a *separate process* resumes it later.
 - **Evaluation.** A 49-example golden dataset (30 policy sections + 12 unanswerable questions)
   is scored by a three-stage **DeepEval** suite judged by a larger model than the generator,
   plus judge-free checks of citations and refusals — see [Evaluation & results](#evaluation--results).
 - **Fully dependency-injected.** LLM, retriever, reranker, and checkpointer are all swappable,
-  so all 140 tests run against fakes in ~20 seconds with no API calls.
+  so all 151 tests run against fakes in ~20 seconds with no API calls.
 
 ## Tech stack
 
@@ -101,7 +103,7 @@ LangGraph `StateGraph`:
 | Tracing | **LangSmith** | Per-node traces from UI, API, CLI and evals, with outcome and 👍/👎 feedback |
 | RAG evaluation | **DeepEval** (judge: Groq `openai/gpt-oss-120b`) | Retrieval, generation and end-to-end metrics as pytest tests |
 | API / UI | **FastAPI** / **Streamlit** | HTTP wrapper around the graph / self-contained chat UI |
-| Testing | **pytest** + **ruff** | 140 tests built on fakes (`FakeLLM`, `FakeCohereClient`) and temporary Chroma stores |
+| Testing | **pytest** + **ruff** | 151 tests built on fakes (`FakeLLM`, `FakeCohereClient`) and temporary Chroma stores |
 | Containers | **Docker** / Compose | `api` + `ui` services and a one-off `ingest` profile from one image |
 
 ## Project structure
@@ -130,7 +132,7 @@ policyguard/
 │   ├── test_retrieval.py            #   stage 1: Contextual Recall + Precision
 │   ├── test_generation.py           #   stage 2: Faithfulness + Answer Relevancy (ideal context)
 │   └── test_pipeline.py             #   stage 3: RAG triad + citation and refusal checks, full app
-└── tests/                           # 140 unit tests, one file per module
+└── tests/                           # 151 unit tests, one file per module
 ```
 
 ## Getting started
@@ -250,7 +252,7 @@ checkpointer are set up once at startup and shared across requests.
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/ask` | POST | `{"question": "...", "history": [...]}` → `{"status": "answered" \| "cannot_answer" \| "needs_review", "answer": ..., "citations": [...], ...}` |
-| `/ask/stream` | POST | Same request; server-sent events `status`, `token`, `error`, then a `final` event with the `/ask` body |
+| `/ask/stream` | POST | Same request; server-sent `status` progress events while the graph runs, then the checked answer as one `token` event and a `final` event with the `/ask` body (`error` if the run fails). A `needs_review` draft is sent only inside `final` |
 | `/resolve` | POST | `{"thread_id": ..., "action": "approve" \| "edit" \| "reject", "answer": ...}` — resumes a `needs_review` thread |
 | `/health` | GET | Liveness check |
 
@@ -319,7 +321,7 @@ pytest
 ```
 
 Both run on every push via [GitHub Actions](.github/workflows/ci.yml). `pytest` collects only
-`tests/`: 140 tests, ~20 seconds, zero live API calls (LangSmith tracing is forced off in
+`tests/`: 151 tests, ~20 seconds, zero live API calls (LangSmith tracing is forced off in
 `tests/conftest.py`). The DeepEval suite in `evals/` runs separately.
 
 | File | Tests | Covers |
@@ -333,9 +335,10 @@ Both run on every push via [GitHub Actions](.github/workflows/ci.yml). `pytest` 
 | `test_chunker.py` | 8 | Markdown hierarchical chunking, parent/child linking |
 | `test_chain.py` | 5 | Context deduping, prompt construction |
 | `test_citations.py` | 5 | Citation parsing (incl. fullwidth `【source: …】`) + validation |
+| `test_streaming.py` | 9 | Progress labels; a rejected draft never reaches the caller (real graph, `FakeLLM`) |
 | `test_dataset.py` | 4 | Golden dataset integrity |
 | `test_vectorstore.py` | 2 | `delete_document` |
-| `test_api_streaming.py` | 1 | `/ask/stream` event shape |
+| `test_api_streaming.py` | 3 | `/ask/stream`: only the checked answer is sent, no token for `needs_review`, errors |
 
 The orchestration tests run the **actual compiled LangGraph app**, including the
 interrupt/checkpoint/resume cycle, with only the LLM faked — so the graph wiring itself is tested.
