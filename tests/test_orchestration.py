@@ -32,6 +32,13 @@ def _sample_doc() -> PolicyDocument:
     )
 
 
+# Scripted grader/verifier replies, in the JSON format those nodes now expect.
+GRADE_ALL = '{"relevant": [0, 1]}'
+GRADE_NONE = '{"relevant": []}'
+GROUNDED = '{"grounded": true, "unsupported_claims": []}'
+NOT_GROUNDED = '{"grounded": false, "unsupported_claims": ["Interns get 10 days of leave"]}'
+
+
 class FakeLLM:
     """Returns canned responses in order. Records the messages it was called with, so tests can
     assert on prompt content (e.g. that conversation history reached the prompt) without caring
@@ -110,27 +117,71 @@ def test_rewrite_query_includes_history_in_prompt():
 
 
 def test_parse_relevant_indices_valid_json():
+    assert nodes.parse_relevant_indices('{"relevant": [0, 2]}', n=3) == [0, 2]
+
+
+def test_parse_relevant_indices_empty_list():
+    assert nodes.parse_relevant_indices('{"relevant": []}', n=3) == []
+
+
+def test_parse_relevant_indices_tolerates_code_fence():
+    assert nodes.parse_relevant_indices('```json\n{"relevant": [1]}\n```', n=3) == [1]
+
+
+def test_parse_relevant_indices_accepts_bare_array():
     assert nodes.parse_relevant_indices("[0, 2]", n=3) == [0, 2]
-
-
-def test_parse_relevant_indices_empty_array():
-    assert nodes.parse_relevant_indices("[]", n=3) == []
 
 
 def test_parse_relevant_indices_fails_open_on_garbage():
     assert nodes.parse_relevant_indices("sure, all of them are relevant!", n=3) == [0, 1, 2]
 
 
+def test_parse_relevant_indices_fails_open_on_wrong_shape():
+    assert nodes.parse_relevant_indices('{"relevant": "all of them"}', n=3) == [0, 1, 2]
+
+
 def test_parse_relevant_indices_drops_out_of_range():
-    assert nodes.parse_relevant_indices("[0, 5, 1]", n=2) == [0, 1]
+    assert nodes.parse_relevant_indices('{"relevant": [0, 5, 1]}', n=2) == [0, 1]
 
 
-def test_parse_grounded_true_on_grounded():
-    assert nodes.parse_grounded("GROUNDED") is True
+def test_parse_verification_grounded():
+    result = nodes.parse_verification('{"grounded": true, "unsupported_claims": []}')
+    assert result.grounded is True
+    assert result.unsupported_claims == []
 
 
-def test_parse_grounded_false_on_not_grounded():
-    assert nodes.parse_grounded("NOT_GROUNDED: cites a section that isn't in the excerpts") is False
+def test_parse_verification_not_grounded_keeps_claims():
+    result = nodes.parse_verification('{"grounded": false, "unsupported_claims": ["Interns get 10 days"]}')
+    assert result.grounded is False
+    assert result.unsupported_claims == ["Interns get 10 days"]
+
+
+def test_parse_verification_fails_closed_on_garbage():
+    # The old string-matching parser would have called this grounded, since it doesn't say NOT_GROUNDED.
+    result = nodes.parse_verification("Looks fine to me!")
+    assert result.grounded is False
+    assert result.unsupported_claims == []
+
+
+def test_parse_verification_fails_closed_on_truncated_json():
+    assert nodes.parse_verification('{"grounded": tr').grounded is False
+
+
+def test_parse_verification_contradiction_is_not_grounded():
+    result = nodes.parse_verification('{"grounded": true, "unsupported_claims": ["Interns get 10 days"]}')
+    assert result.grounded is False
+
+
+def test_build_revision_note_lists_each_problem():
+    note = nodes.build_revision_note("Interns get 10 days.", ["Interns get 10 days", "Cited a missing source"])
+    assert "Previous answer:\nInterns get 10 days." in note
+    assert "- Interns get 10 days" in note
+    assert "- Cited a missing source" in note
+
+
+def test_build_revision_note_without_feedback_uses_generic_problem():
+    note = nodes.build_revision_note("some draft", [])
+    assert f"- {nodes.GENERIC_REVISION_PROBLEM}" in note
 
 
 def test_route_after_grading_no_documents_goes_to_cannot_answer():
@@ -203,7 +254,7 @@ def test_graph_passes_history_into_rewrite_query_prompt(tmp_path):
     llm = FakeLLM(
         [
             "does the annual leave policy apply to interns",  # rewrite_query
-            "[]",  # grade_documents: nothing relevant, keeps the test short
+            GRADE_NONE,  # grade_documents: nothing relevant, keeps the test short
         ]
     )
     app = build_graph(store, llm=llm)
@@ -222,9 +273,9 @@ def test_graph_happy_path_ends_grounded(tmp_path):
     llm = FakeLLM(
         [
             "how much annual leave and carryover is allowed",  # rewrite_query
-            "[0, 1]",  # grade_documents: keep everything
+            GRADE_ALL,  # grade_documents: keep everything
             "Employees carry over up to 5 days. [source: sample-policy, Annual Leave]",  # generate
-            "GROUNDED",  # verify_answer
+            GROUNDED,  # verify_answer
         ]
     )
     app = build_graph(store, llm=llm)
@@ -243,7 +294,7 @@ def test_graph_no_relevant_documents_routes_to_cannot_answer(tmp_path):
     llm = FakeLLM(
         [
             "unrelated rewritten query",  # rewrite_query
-            "[]",  # grade_documents: nothing relevant
+            GRADE_NONE,  # grade_documents: nothing relevant
         ]
     )
     app = build_graph(store, llm=llm)
@@ -260,11 +311,11 @@ def test_graph_retries_generation_after_failed_verification_then_succeeds(tmp_pa
     llm = FakeLLM(
         [
             "rewritten query",  # rewrite_query
-            "[0, 1]",  # grade_documents
+            GRADE_ALL,  # grade_documents
             "an ungrounded first answer",  # generate (attempt 1)
-            "NOT_GROUNDED",  # verify_answer (attempt 1)
+            NOT_GROUNDED,  # verify_answer (attempt 1)
             "a corrected, grounded answer [source: sample-policy, Annual Leave]",  # generate (attempt 2)
-            "GROUNDED",  # verify_answer (attempt 2)
+            GROUNDED,  # verify_answer (attempt 2)
         ]
     )
     app = build_graph(store, llm=llm)
@@ -275,6 +326,57 @@ def test_graph_retries_generation_after_failed_verification_then_succeeds(tmp_pa
     assert result["grounded"] is True
     assert result["needs_human_review"] is False
     assert "corrected" in result["answer"]
+    assert result["verifier_feedback"] == []  # cleared once the answer passes
+
+
+def test_retry_prompt_contains_previous_answer_and_verifier_feedback(tmp_path):
+    store = _build_test_store(tmp_path)
+    llm = FakeLLM(
+        [
+            "rewritten query",  # rewrite_query
+            GRADE_ALL,  # grade_documents
+            "Interns get 10 days of leave. [source: sample-policy, Intern Leave]",  # generate (attempt 1)
+            NOT_GROUNDED,  # verify_answer (attempt 1)
+            "Full-time employees get 21 days. [source: sample-policy, Annual Leave]",  # generate (attempt 2)
+            GROUNDED,  # verify_answer (attempt 2)
+        ]
+    )
+    app = build_graph(store, llm=llm)
+
+    app.invoke(initial_state("how much leave do interns get"))
+
+    first_generate_prompt = llm.received_messages[2][1].content
+    retry_generate_prompt = llm.received_messages[4][1].content
+    # First attempt is a plain prompt; only the retry gets the revision note.
+    assert "failed a fact-check" not in first_generate_prompt
+    assert "failed a fact-check" in retry_generate_prompt
+    assert "Previous answer:\nInterns get 10 days of leave." in retry_generate_prompt
+    # The verifier's unsupported claim...
+    assert "- Interns get 10 days of leave" in retry_generate_prompt
+    # ...and the made-up citation (no "Intern Leave" section was retrieved) are both fed back.
+    assert "Cited [source: sample-policy, Intern Leave]" in retry_generate_prompt
+
+
+def test_garbled_verifier_reply_does_not_pass_the_answer(tmp_path):
+    store = _build_test_store(tmp_path)
+    llm = FakeLLM(
+        [
+            "rewritten query",  # rewrite_query
+            GRADE_ALL,  # grade_documents
+            "answer attempt 1",  # generate
+            "Looks fine to me!",  # verify: unparseable -> treated as NOT grounded
+            "answer attempt 2",  # generate (retry, with the generic revision note)
+            GROUNDED,  # verify
+        ]
+    )
+    app = build_graph(store, llm=llm)
+
+    result = app.invoke(initial_state("how many carryover days do I get"))
+
+    assert result["retry_count"] == 2  # the garbled reply forced a retry instead of passing
+    assert result["answer"] == "answer attempt 2"
+    retry_generate_prompt = llm.received_messages[4][1].content
+    assert nodes.GENERIC_REVISION_PROBLEM in retry_generate_prompt
 
 
 def test_graph_pauses_for_human_review_after_exhausting_retries(tmp_path):
@@ -282,11 +384,11 @@ def test_graph_pauses_for_human_review_after_exhausting_retries(tmp_path):
     llm = FakeLLM(
         [
             "rewritten query",  # rewrite_query
-            "[0, 1]",  # grade_documents
+            GRADE_ALL,  # grade_documents
             "answer attempt 1",  # generate
-            "NOT_GROUNDED",  # verify
+            NOT_GROUNDED,  # verify
             "answer attempt 2",  # generate
-            "NOT_GROUNDED",  # verify -- retry_count now at MAX_RETRIES
+            NOT_GROUNDED,  # verify -- retry_count now at MAX_RETRIES
         ]
     )
     app = build_graph(store, llm=llm, checkpointer=InMemorySaver())
@@ -298,6 +400,8 @@ def test_graph_pauses_for_human_review_after_exhausting_retries(tmp_path):
     payload = result["__interrupt__"][0].value
     assert payload["retry_count"] == nodes.MAX_RETRIES
     assert payload["draft_answer"] == "answer attempt 2"
+    # The reviewer sees why the draft failed.
+    assert payload["verifier_feedback"] == ["Interns get 10 days of leave"]
 
     # graph state itself isn't finalized yet -- it's paused mid-way through escalate_to_human
     state = app.get_state(config)
@@ -309,11 +413,11 @@ def test_resume_approve_keeps_draft_answer(tmp_path):
     llm = FakeLLM(
         [
             "rewritten query",
-            "[0, 1]",
+            GRADE_ALL,
             "answer attempt 1",
-            "NOT_GROUNDED",
+            NOT_GROUNDED,
             "answer attempt 2",
-            "NOT_GROUNDED",
+            NOT_GROUNDED,
         ]
     )
     app = build_graph(store, llm=llm, checkpointer=InMemorySaver())
@@ -332,11 +436,11 @@ def test_resume_edit_replaces_answer(tmp_path):
     llm = FakeLLM(
         [
             "rewritten query",
-            "[0, 1]",
+            GRADE_ALL,
             "answer attempt 1",
-            "NOT_GROUNDED",
+            NOT_GROUNDED,
             "answer attempt 2",
-            "NOT_GROUNDED",
+            NOT_GROUNDED,
         ]
     )
     app = build_graph(store, llm=llm, checkpointer=InMemorySaver())
@@ -356,11 +460,11 @@ def test_resume_reject_returns_cannot_answer_message(tmp_path):
     llm = FakeLLM(
         [
             "rewritten query",
-            "[0, 1]",
+            GRADE_ALL,
             "answer attempt 1",
-            "NOT_GROUNDED",
+            NOT_GROUNDED,
             "answer attempt 2",
-            "NOT_GROUNDED",
+            NOT_GROUNDED,
         ]
     )
     app = build_graph(store, llm=llm, checkpointer=InMemorySaver())

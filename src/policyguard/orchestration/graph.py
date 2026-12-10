@@ -97,6 +97,7 @@ def initial_state(question: str, history: list[dict] | None = None) -> GraphStat
         citations=[],
         invalid_citations=[],
         grounded=False,
+        verifier_feedback=[],
         hallucination_score=0.0,
         retry_count=0,
         needs_human_review=False,

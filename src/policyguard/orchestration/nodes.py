@@ -3,9 +3,15 @@
 Flow: rewrite_query -> retrieve -> grade_documents -> (cannot_answer | generate) ->
 verify_answer -> (generate [retry] | escalate_to_human | end).
 
-Parsing helpers (parse_relevant_indices, parse_grounded, _apply_human_decision) are split
-out from the node functions that call the LLM / pause the graph so they can be
-unit-tested without live API calls or a running graph.
+Parsing helpers (parse_relevant_indices, parse_verification, build_revision_note,
+_apply_human_decision) are split out from the node functions that call the LLM / pause the
+graph so they can be unit-tested without live API calls or a running graph.
+
+The grader and verifier reply in JSON, validated with Pydantic. They fail in opposite
+directions on an unparseable reply, on purpose: the grader is only a recall filter, so it
+keeps every excerpt (dropping them would turn a parse glitch into a false "cannot answer");
+the verifier is the safety gate, so it treats the answer as NOT grounded (a parse glitch must
+never let an unchecked answer through).
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
+from pydantic import BaseModel, ValidationError
 
 from policyguard.generation.chain import ContextBlock, build_context_blocks
 from policyguard.generation.citations import Citation, parse_citations, validate_citations
@@ -68,8 +75,9 @@ Question: {question}
 Excerpts:
 {excerpts}
 
-Return a JSON array containing the 0-based indices of the excerpts that are relevant to \
-answering the question. Return ONLY the JSON array, e.g. [0, 2]. If none are relevant, return [].
+Return ONLY a JSON object, with no other text, listing the 0-based indices of the excerpts \
+that are relevant to answering the question, e.g. {{"relevant": [0, 2]}}. If none are \
+relevant, return {{"relevant": []}}.
 """
 
 VERIFY_PROMPT_TEMPLATE = """You are checking whether an answer is fully supported by the policy \
@@ -81,14 +89,31 @@ Excerpts:
 Answer to check:
 {answer}
 
-Respond with the single word GROUNDED if every claim in the answer is supported by the excerpts. \
-Respond with NOT_GROUNDED if the answer contains any claim not supported by the excerpts. An \
-answer that makes no factual claims at all -- for example, one that says it cannot answer or \
-doesn't have enough information -- is vacuously grounded: respond GROUNDED, since there is \
-nothing left unsupported.
+Return ONLY a JSON object, with no other text, in this form:
+{{"grounded": true or false, "unsupported_claims": ["<claim from the answer>", ...]}}
 
-Respond with only that one word.
+List in "unsupported_claims" every claim in the answer that the excerpts do not support, \
+quoted or closely paraphrased from the answer. Set "grounded" to true only if every claim is \
+supported, in which case "unsupported_claims" is []. An answer that makes no factual claims at \
+all -- for example, one that says it cannot answer or doesn't have enough information -- is \
+vacuously grounded: return {{"grounded": true, "unsupported_claims": []}}.
 """
+
+REVISION_INSTRUCTIONS = """Your previous answer to this question failed a fact-check against \
+the policy excerpts above.
+
+Previous answer:
+{previous_answer}
+
+Problems found:
+{problems}
+
+Write a corrected answer. Remove or fix every problem listed, keep only claims directly \
+supported by the policy excerpts above, and cite only sources shown above. Reply with only the \
+corrected answer."""
+
+# Used when the verifier's reply couldn't be parsed, so there's no specific claim to point at.
+GENERIC_REVISION_PROBLEM = "The previous answer could not be confirmed as fully supported by the excerpts."
 
 
 def _invoke_text(llm: BaseChatModel, system: str, user: str) -> str:
@@ -288,16 +313,38 @@ def retrieve(
     return {"documents": [_block_to_dict(b) for b in build_context_blocks(candidates)]}
 
 
-def parse_relevant_indices(raw_text: str, n: int) -> list[int]:
-    """Fails open (keeps everything) if the grader's output can't be parsed as a JSON array."""
-    match = re.search(r"\[[^\]]*\]", raw_text)
+class GradeResult(BaseModel):
+    relevant: list[int]
+
+
+class VerificationResult(BaseModel):
+    grounded: bool
+    unsupported_claims: list[str] = []
+
+
+def _extract_json(raw_text: str) -> object | None:
+    """Pulls the first JSON object/array out of an LLM reply, tolerating ```json fences or a
+    sentence of preamble around it. Returns None if nothing parses."""
+    match = re.search(r"[\[{].*[\]}]", raw_text, re.DOTALL)
     if not match:
-        return list(range(n))
+        return None
     try:
-        indices = json.loads(match.group(0))
+        return json.loads(match.group(0))
     except json.JSONDecodeError:
+        return None
+
+
+def parse_relevant_indices(raw_text: str, n: int) -> list[int]:
+    """Fails OPEN (keeps every excerpt) if the grader's reply can't be parsed -- see module
+    docstring. A bare array like [0, 2] is accepted too, in case the model drops the wrapper."""
+    data = _extract_json(raw_text)
+    if isinstance(data, list):
+        data = {"relevant": data}
+    try:
+        result = GradeResult.model_validate(data)
+    except ValidationError:
         return list(range(n))
-    return [i for i in indices if isinstance(i, int) and 0 <= i < n]
+    return [i for i in result.relevant if 0 <= i < n]
 
 
 def grade_documents(state: GraphState, llm: BaseChatModel) -> dict:
@@ -328,12 +375,22 @@ def cannot_answer(state: GraphState) -> dict:
     }
 
 
+def build_revision_note(previous_answer: str, feedback: list[str]) -> str:
+    problems = feedback or [GENERIC_REVISION_PROBLEM]
+    return REVISION_INSTRUCTIONS.format(
+        previous_answer=previous_answer,
+        problems="\n".join(f"- {p}" for p in problems),
+    )
+
+
 def generate(state: GraphState, llm: BaseChatModel, config: RunnableConfig | None = None) -> dict:
     context_blocks = [_block_from_dict(d) for d in state["graded_documents"]]
-    messages = [
-        SystemMessage(content=SYSTEM_PROMPT),
-        HumanMessage(content=build_user_prompt(state["rewritten_query"], context_blocks)),
-    ]
+    user_prompt = build_user_prompt(state["rewritten_query"], context_blocks)
+    # On a retry, `answer` still holds the draft that just failed verification -- show it to
+    # the model along with what was wrong, so it revises that draft rather than re-rolling.
+    if state.get("retry_count", 0) > 0:
+        user_prompt += "\n\n" + build_revision_note(state["answer"], state.get("verifier_feedback", []))
+    messages = [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=user_prompt)]
 
     token_queue = (config or {}).get("configurable", {}).get("token_queue")
     if token_queue is not None:
@@ -344,7 +401,7 @@ def generate(state: GraphState, llm: BaseChatModel, config: RunnableConfig | Non
             token_queue.put(text)
         answer_text = "".join(chunks)
     else:
-        answer_text = _invoke_text(llm, SYSTEM_PROMPT, build_user_prompt(state["rewritten_query"], context_blocks))
+        answer_text = _invoke_text(llm, SYSTEM_PROMPT, user_prompt)
 
     available = {(b.doc_id, b.section) for b in context_blocks}
     valid, invalid = validate_citations(parse_citations(answer_text), available)
@@ -357,9 +414,17 @@ def generate(state: GraphState, llm: BaseChatModel, config: RunnableConfig | Non
     }
 
 
-def parse_grounded(raw_text: str) -> bool:
-    """Fails open (assumes grounded) unless the verifier explicitly says otherwise."""
-    return "NOT_GROUNDED" not in raw_text.upper()
+def parse_verification(raw_text: str) -> VerificationResult:
+    """Fails CLOSED (not grounded, no specific claims) if the verifier's reply can't be parsed --
+    see module docstring. A reply that says grounded=true but still lists unsupported claims
+    contradicts itself, so it's also treated as not grounded."""
+    try:
+        result = VerificationResult.model_validate(_extract_json(raw_text))
+    except ValidationError:
+        return VerificationResult(grounded=False, unsupported_claims=[])
+    if result.unsupported_claims:
+        result.grounded = False
+    return result
 
 
 def verify_answer(state: GraphState, llm: BaseChatModel) -> dict:
@@ -367,13 +432,20 @@ def verify_answer(state: GraphState, llm: BaseChatModel) -> dict:
     excerpts = "\n\n".join(f"({b.doc_id}, {b.section})\n{b.text}" for b in context_blocks)
     prompt = VERIFY_PROMPT_TEMPLATE.format(excerpts=excerpts, answer=state["answer"])
     raw = _invoke_text(llm, "You are a strict faithfulness checker.", prompt)
+    verification = parse_verification(raw)
+
     # A citation pointing at a (doc_id, section) that wasn't actually retrieved is itself a
     # faithfulness failure, even if the LLM-judged claim content happens to be accurate --
-    # so it counts against groundedness the same way a failed verify_answer check does.
-    grounded = parse_grounded(raw) and not state["invalid_citations"]
+    # so it counts against groundedness and is reported back to `generate` like any other claim.
+    feedback = list(verification.unsupported_claims) + [
+        f"Cited [source: {c['doc_id']}, {c['section']}], which is not one of the provided excerpts."
+        for c in state["invalid_citations"]
+    ]
+    grounded = verification.grounded and not state["invalid_citations"]
 
     return {
         "grounded": grounded,
+        "verifier_feedback": [] if grounded else feedback,
         "hallucination_score": 1.0 if grounded else 0.0,
         "needs_human_review": (not grounded) and state.get("retry_count", 0) >= MAX_RETRIES,
     }
@@ -414,6 +486,8 @@ def escalate_to_human(state: GraphState) -> dict:
             "question": state["question"],
             "draft_answer": state["answer"],
             "invalid_citations": state["invalid_citations"],
+            # Why the draft failed, so the reviewer doesn't have to re-check it from scratch.
+            "verifier_feedback": state.get("verifier_feedback", []),
             "retry_count": state["retry_count"],
         }
     )

@@ -29,6 +29,10 @@ class GraphState(TypedDict):
     citations: list[dict]
     invalid_citations: list[dict]
     grounded: bool
+    # Why the latest answer failed verification: the verifier's unsupported claims plus any
+    # citations to sources that weren't retrieved. Fed back into `generate` on a retry so the
+    # revision is targeted instead of a blind re-roll. Empty when the answer passed.
+    verifier_feedback: list[str]
     hallucination_score: float
     retry_count: int
     needs_human_review: bool

@@ -51,7 +51,7 @@ LangGraph `StateGraph`:
 - `retrieve` runs dense + BM25 search, fuses the results, and reranks them with Cohere.
 - `grade_documents` drops irrelevant excerpts; if nothing survives → `cannot_answer`.
 - `generate` writes an answer with forced citations; `verify_answer` checks it is grounded and
-  loops back to `generate` while retries remain.
+  loops back to `generate` while retries remain, telling it which claims and citations failed.
 - When retries run out, `escalate_to_human` pauses the graph (`interrupt()` + SQLite checkpoint)
   until a human approves, edits, or rejects the answer.
 
@@ -76,14 +76,15 @@ LangGraph `StateGraph`:
   interns?"* into a standalone query. `generate` never sees the chat history, so every claim
   still has to come from retrieved policy text.
 - **A hallucination check that acts.** A second LLM pass verifies the answer is supported; if
-  not, the graph regenerates (bounded retries) instead of shipping a low-confidence answer.
+  not, the graph regenerates with the specific failures fed back (bounded retries), and a
+  verifier reply that can't be parsed counts as a failure, never a pass.
 - **Real human-in-the-loop.** Exhausted retries pause the graph via LangGraph `interrupt()` and
   persist state to SQLite under a `thread_id`; a *separate process* resumes it later.
 - **Evaluation.** A 49-example golden dataset (30 policy sections + 12 unanswerable questions)
-  is scored by a four-metric `run_eval` harness and by a three-stage **DeepEval** suite judged
-  by a larger model than the generator — see [Evaluation & results](#evaluation--results).
+  is scored by a three-stage **DeepEval** suite judged by a larger model than the generator,
+  plus judge-free checks of citations and refusals — see [Evaluation & results](#evaluation--results).
 - **Fully dependency-injected.** LLM, retriever, reranker, and checkpointer are all swappable,
-  so all 142 tests run against fakes in ~20 seconds with no API calls.
+  so all 140 tests run against fakes in ~20 seconds with no API calls.
 
 ## Tech stack
 
@@ -100,7 +101,7 @@ LangGraph `StateGraph`:
 | Tracing | **LangSmith** | Per-node traces from UI, API, CLI and evals, with outcome and 👍/👎 feedback |
 | RAG evaluation | **DeepEval** (judge: Groq `openai/gpt-oss-120b`) | Retrieval, generation and end-to-end metrics as pytest tests |
 | API / UI | **FastAPI** / **Streamlit** | HTTP wrapper around the graph / self-contained chat UI |
-| Testing | **pytest** + **ruff** | 142 tests built on fakes (`FakeLLM`, `FakeCohereClient`) and temporary Chroma stores |
+| Testing | **pytest** + **ruff** | 140 tests built on fakes (`FakeLLM`, `FakeCohereClient`) and temporary Chroma stores |
 | Containers | **Docker** / Compose | `api` + `ui` services and a one-off `ingest` profile from one image |
 
 ## Project structure
@@ -120,7 +121,7 @@ policyguard/
 │   ├── retrieval/                   # bm25.py, hybrid.py (RRF), reranker.py (Cohere)
 │   ├── orchestration/               # state.py, nodes.py (nodes, intent checks, routing), graph.py,
 │   │                                # ask.py (CLI), resolve.py (CLI: resume a paused thread)
-│   ├── evaluation/                  # dataset.py, evaluators.py, run_eval.py (CLI), deepeval_judge.py
+│   ├── evaluation/                  # dataset.py (golden set loader), deepeval_judge.py (Groq judge)
 │   ├── observability.py             # LangSmith trace labels, outcome + 👍/👎 feedback
 │   ├── api/                         # app.py (/ask, /ask/stream, /resolve, /health), schemas.py
 │   └── ui/                          # app.py (Streamlit chat, runs the graph in-process), errors.py
@@ -128,8 +129,8 @@ policyguard/
 │   ├── conftest.py                  #   shared fixtures: judge, store, retriever, reranker, generator
 │   ├── test_retrieval.py            #   stage 1: Contextual Recall + Precision
 │   ├── test_generation.py           #   stage 2: Faithfulness + Answer Relevancy (ideal context)
-│   └── test_pipeline.py             #   stage 3: RAG triad over the full LangGraph app
-└── tests/                           # 142 unit tests, one file per module
+│   └── test_pipeline.py             #   stage 3: RAG triad + citation and refusal checks, full app
+└── tests/                           # 140 unit tests, one file per module
 ```
 
 ## Getting started
@@ -149,7 +150,7 @@ cp .env.example .env         # then add your API keys
 | `COHERE_RERANK_MODEL` | — | Default `rerank-v3.5` |
 | `HUGGINGFACE_API_KEY` | — | Optional HuggingFace embeddings (`HF_TOKEN` also works). Ingest and query with the same setting — vectors from different models don't mix |
 | `LANGSMITH_TRACING` | — | **`.env.example` ships with `true`**; set `false` to disable tracing |
-| `LANGSMITH_API_KEY` / `LANGSMITH_PROJECT` | Tracing, `run_eval --langsmith` | See [Observability](#observability-langsmith) |
+| `LANGSMITH_API_KEY` / `LANGSMITH_PROJECT` | Tracing | See [Observability](#observability-langsmith) |
 | `POLICYGUARD_ENV` | — | Labels traces by deployment (e.g. `demo`); default `local` |
 | `DEEPEVAL_JUDGE_MODEL` | — | Default `openai/gpt-oss-120b` |
 | `EVAL_INCLUDE_REASON` | — | `1` makes DeepEval record the judge's reasoning (off to save tokens) |
@@ -182,7 +183,6 @@ streamlit run src/policyguard/ui/app.py
 uvicorn policyguard.api.app:app --reload
 
 # Evaluation
-python -m policyguard.evaluation.run_eval               # local scorecard (add --langsmith to track)
 deepeval test run evals/test_retrieval.py               # stage 1 (also test_generation.py, test_pipeline.py)
 deepeval test run evals/test_pipeline.py -k "office-hours-01 or tor-approval-01"   # a subset
 
@@ -319,21 +319,21 @@ pytest
 ```
 
 Both run on every push via [GitHub Actions](.github/workflows/ci.yml). `pytest` collects only
-`tests/`: 142 tests, ~20 seconds, zero live API calls (LangSmith tracing is forced off in
+`tests/`: 140 tests, ~20 seconds, zero live API calls (LangSmith tracing is forced off in
 `tests/conftest.py`). The DeepEval suite in `evals/` runs separately.
 
 | File | Tests | Covers |
 | --- | --- | --- |
-| `test_orchestration.py` | 37 | Every node and routing decision, history resolution, full-graph interrupt/resume via `FakeLLM` |
+| `test_orchestration.py` | 47 | Every node and routing decision, history resolution, full-graph interrupt/resume via `FakeLLM` |
 | `test_pdf_ingestion.py` | 21 | PDF topic chunking + window fallback, sidecar validation, guessed defaults |
 | `test_observability.py` | 17 | Trace labels, outcome classification, feedback, no-op when tracing is off |
-| `test_evaluation.py` | 16 | Dataset integrity, programmatic and LLM-judge metrics |
 | `test_pdf_structure.py` | 12 | PDF heading recovery and cleanup, word-boundary splitting |
 | `test_retrieval.py` | 9 | BM25, RRF fusion, Cohere reranker (fake client) |
 | `test_ui_errors.py` | 9 | Groq/Cohere errors → friendly UI messages |
 | `test_chunker.py` | 8 | Markdown hierarchical chunking, parent/child linking |
 | `test_chain.py` | 5 | Context deduping, prompt construction |
 | `test_citations.py` | 5 | Citation parsing (incl. fullwidth `【source: …】`) + validation |
+| `test_dataset.py` | 4 | Golden dataset integrity |
 | `test_vectorstore.py` | 2 | `delete_document` |
 | `test_api_streaming.py` | 1 | `/ask/stream` event shape |
 
@@ -388,6 +388,11 @@ What the failures mean:
 - **Contextual Relevancy is low (mean 0.32) by design of the metric:** it scores the share of
   *sentences* relevant to the question, so "When is a medical certificate required?" scores 0.25
   against the perfect four-sentence Sick Leave clause. It's tracked, not used as pass/fail.
+
+Stage 3 also runs two judge-free checks. Each answerable question must cite its golden section
+and nothing outside the retrieved context. Each of the 12 unanswerable questions must be declined
+with no citations. These checks were added after the 2026-10-02 run, so they aren't in the table
+yet.
 
 **Before/after: fixed windows → topic chunks.** The first run used ~2,000-char fixed `Part N`
 windows that mixed several topics. Rebuilding the PDF chunker around the document's headings
