@@ -94,6 +94,9 @@ def test_pipeline(example: GoldenExample, app, judge, threshold, include_reason)
         retrieval_context=[d["text"] for d in context],
         additional_metadata={
             "rewritten_query": result["rewritten_query"],
+            # Set only when the first search found nothing relevant and `requery` searched again.
+            "search_query": result["search_query"],
+            "requeried": result["requery_count"] > 0,
             "expected_section": example.expected_section,
             "retrieved_sections": [d["section"] for d in result["documents"]],
             "graded_sections": [d["section"] for d in context],

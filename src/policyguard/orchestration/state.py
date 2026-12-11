@@ -23,6 +23,12 @@ class GraphState(TypedDict):
     # still comes only from retrieved, graded policy excerpts rather than conversational memory.
     history: list[dict]
     rewritten_query: str
+    # What `retrieve` actually searches for. Empty until `requery` writes an alternative search
+    # after a search found nothing relevant; `retrieve` falls back to `rewritten_query` when
+    # empty. Grading and generation always use `rewritten_query` -- the user's actual question --
+    # so a broadened search never changes the question being answered.
+    search_query: str
+    requery_count: int
     documents: list[dict]
     graded_documents: list[dict]
     answer: str

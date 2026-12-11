@@ -184,9 +184,55 @@ def test_build_revision_note_without_feedback_uses_generic_problem():
     assert f"- {nodes.GENERIC_REVISION_PROBLEM}" in note
 
 
-def test_route_after_grading_no_documents_goes_to_cannot_answer():
-    state = {"graded_documents": []}
+def test_route_after_grading_no_documents_searches_again_first():
+    state = {"graded_documents": [], "requery_count": 0}
+    assert nodes.route_after_grading(state) == "requery"
+
+
+def test_route_after_grading_no_documents_after_requery_goes_to_cannot_answer():
+    state = {"graded_documents": [], "requery_count": nodes.MAX_REQUERIES}
     assert nodes.route_after_grading(state) == "cannot_answer"
+
+
+def test_requery_prompt_includes_question_failed_query_and_sections():
+    llm = FakeLLM(['"earned leave entitlement"'])
+    state = {
+        "rewritten_query": "how many vacation days do I get",
+        "search_query": "",
+        "requery_count": 0,
+        "documents": [{"doc_id": "d", "section": "Office Hours", "text": "t"}],
+    }
+
+    result = nodes.requery(state, llm=llm)
+
+    prompt = llm.received_messages[0][1].content
+    assert "Question: how many vacation days do I get" in prompt
+    # With no earlier search_query, the failed query is the rewritten question itself.
+    assert "Search query that found nothing relevant: how many vacation days do I get" in prompt
+    assert "Office Hours" in prompt
+    assert result == {"search_query": "earned leave entitlement", "requery_count": 1}
+
+
+def test_retrieve_searches_with_search_query_but_reranks_against_the_question():
+    class SpyRetriever:
+        def retrieve(self, query, k):
+            self.query = query
+            return ["candidate"]
+
+    class SpyReranker:
+        def rerank(self, query, matches, top_k):
+            self.query = query
+            return []  # nothing survives, so no real chunk objects are needed downstream
+
+    retriever, reranker = SpyRetriever(), SpyReranker()
+    state = {"rewritten_query": "vacation days", "search_query": "earned leave"}
+    nodes.retrieve(state, retriever, reranker=reranker)
+    assert retriever.query == "earned leave"
+    assert reranker.query == "vacation days"
+
+    # Without a search_query (first search, or callers like the evals), the question is searched.
+    nodes.retrieve({"rewritten_query": "vacation days"}, retriever, reranker=reranker)
+    assert retriever.query == "vacation days"
 
 
 def test_route_after_grading_with_documents_goes_to_generate():
@@ -255,6 +301,8 @@ def test_graph_passes_history_into_rewrite_query_prompt(tmp_path):
         [
             "does the annual leave policy apply to interns",  # rewrite_query
             GRADE_NONE,  # grade_documents: nothing relevant, keeps the test short
+            "intern leave entitlement",  # requery
+            GRADE_NONE,  # grade_documents (second search): still nothing
         ]
     )
     app = build_graph(store, llm=llm)
@@ -295,6 +343,8 @@ def test_graph_no_relevant_documents_routes_to_cannot_answer(tmp_path):
         [
             "unrelated rewritten query",  # rewrite_query
             GRADE_NONE,  # grade_documents: nothing relevant
+            "quantum computing usage rules",  # requery
+            GRADE_NONE,  # grade_documents (second search): still nothing
         ]
     )
     app = build_graph(store, llm=llm)
@@ -303,7 +353,35 @@ def test_graph_no_relevant_documents_routes_to_cannot_answer(tmp_path):
 
     assert "don't have enough information" in result["answer"]
     assert result["graded_documents"] == []
-    assert llm.call_count == 2  # generate/verify never invoked
+    assert result["requery_count"] == 1  # searched again exactly once before giving up
+    assert llm.call_count == 4  # generate/verify never invoked
+
+
+def test_graph_requery_finds_relevant_excerpts_then_answers(tmp_path):
+    store = _build_test_store(tmp_path)
+    llm = FakeLLM(
+        [
+            "how many vacation days roll over",  # rewrite_query
+            GRADE_NONE,  # grade_documents: first search found nothing relevant
+            "annual leave carryover rules",  # requery
+            GRADE_ALL,  # grade_documents (second search)
+            "Up to 5 days carry over. [source: sample-policy, Annual Leave]",  # generate
+            GROUNDED,  # verify_answer
+        ]
+    )
+    app = build_graph(store, llm=llm)
+
+    result = app.invoke(initial_state("how many vacation days roll over"))
+
+    assert result["grounded"] is True
+    assert result["requery_count"] == 1
+    assert result["search_query"] == "annual leave carryover rules"
+    # Grading and generation still work from the user's question, not the alternative search.
+    second_grade_prompt = llm.received_messages[3][1].content
+    generate_prompt = llm.received_messages[4][1].content
+    assert "Question: how many vacation days roll over" in second_grade_prompt
+    assert "Question: how many vacation days roll over" in generate_prompt
+    assert "annual leave carryover rules" not in generate_prompt
 
 
 def test_graph_retries_generation_after_failed_verification_then_succeeds(tmp_path):

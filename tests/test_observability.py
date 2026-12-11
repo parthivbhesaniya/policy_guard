@@ -117,8 +117,18 @@ def test_outcome_feedback_counts_retries_and_invalid_citations_for_generated_ans
 
     assert observability.outcome_feedback(state) == [
         {"key": "outcome", "value": "answered"},
+        {"key": "requeries", "score": 0},
         {"key": "retries", "score": 1},
         {"key": "invalid_citations", "score": 1},
+    ]
+
+
+def test_outcome_feedback_counts_requeries_for_runs_that_searched():
+    state = _state(documents=[], graded_documents=[], retry_count=0, requery_count=1)
+
+    assert observability.outcome_feedback(state) == [
+        {"key": "outcome", "value": "cannot_answer"},
+        {"key": "requeries", "score": 1},
     ]
 
 
@@ -137,7 +147,7 @@ def test_record_outcome_sends_feedback_attached_to_the_trace(tracing_on):
 
     observability.record_outcome(run_id, _state(), client=client, background=False)
 
-    assert [c["key"] for c in client.calls] == ["outcome", "retries", "invalid_citations"]
+    assert [c["key"] for c in client.calls] == ["outcome", "requeries", "retries", "invalid_citations"]
     assert all(c["run_id"] == run_id and c["trace_id"] == run_id for c in client.calls)
     assert all(c["session_id"] == FakeFeedbackClient.PROJECT_ID for c in client.calls)
 

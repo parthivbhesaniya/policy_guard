@@ -1,7 +1,8 @@
 """Builds the LangGraph orchestrator.
 
-rewrite_query -> retrieve -> grade_documents -> (cannot_answer | generate) -> verify_answer
-    -> (generate [retry, up to MAX_RETRIES] | escalate_to_human | end)
+rewrite_query -> retrieve -> grade_documents
+    -> (generate | requery -> retrieve [once, MAX_REQUERIES] | cannot_answer)
+generate -> verify_answer -> (generate [retry, up to MAX_RETRIES] | escalate_to_human | end)
 
 `retrieve` does hybrid retrieval (dense vector search + BM25 keyword search, fused via
 reciprocal rank fusion) and, if a reranker is supplied, reranks the fused candidates down to
@@ -49,6 +50,7 @@ def build_graph(
     graph.add_node("handle_clarification", nodes.handle_clarification)
     graph.add_node("retrieve", partial(nodes.retrieve, retriever=retriever, reranker=reranker, k=k, fetch_k=fetch_k))
     graph.add_node("grade_documents", partial(nodes.grade_documents, llm=llm))
+    graph.add_node("requery", partial(nodes.requery, llm=llm))
     graph.add_node("generate", partial(nodes.generate, llm=llm))
     graph.add_node("verify_answer", partial(nodes.verify_answer, llm=llm))
     graph.add_node("cannot_answer", nodes.cannot_answer)
@@ -72,8 +74,9 @@ def build_graph(
     graph.add_conditional_edges(
         "grade_documents",
         nodes.route_after_grading,
-        {"generate": "generate", "cannot_answer": "cannot_answer"},
+        {"generate": "generate", "requery": "requery", "cannot_answer": "cannot_answer"},
     )
+    graph.add_edge("requery", "retrieve")
     graph.add_edge("generate", "verify_answer")
     graph.add_conditional_edges(
         "verify_answer",
@@ -91,6 +94,8 @@ def initial_state(question: str, history: list[dict] | None = None) -> GraphStat
         question=question,
         history=history or [],
         rewritten_query="",
+        search_query="",
+        requery_count=0,
         documents=[],
         graded_documents=[],
         answer="",

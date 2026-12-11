@@ -45,6 +45,8 @@ def stage_label(node: str, update: dict, attempts: int) -> str | None:
         return "Checking which excerpts are relevant..."
     if node == "grade_documents":
         return "Writing answer..." if update.get("graded_documents") else None
+    if node == "requery":
+        return "No relevant excerpts found, searching again with different wording..."
     if node == "generate":
         return "Checking the answer against the policy..."
     if node == "verify_answer":

@@ -49,7 +49,10 @@ LangGraph `StateGraph`:
 - `rewrite_query` resolves follow-ups into a standalone query. Its outgoing edge also checks
   intent, so greetings, off-topic and overly vague questions are answered without retrieval.
 - `retrieve` runs dense + BM25 search, fuses the results, and reranks them with Cohere.
-- `grade_documents` drops irrelevant excerpts; if nothing survives → `cannot_answer`.
+- `grade_documents` drops irrelevant excerpts. If nothing survives, `requery` writes a
+  differently-worded search (e.g. "earned leave" for "vacation") and `retrieve` searches once
+  more; only the search changes, grading and generation still use the user's question. If the
+  second search finds nothing relevant either → `cannot_answer`.
 - `generate` writes an answer with forced citations; `verify_answer` checks it is grounded and
   loops back to `generate` while retries remain, telling it which claims and citations failed.
 - When retries run out, `escalate_to_human` pauses the graph (`interrupt()` + SQLite checkpoint)
@@ -86,7 +89,7 @@ LangGraph `StateGraph`:
   is scored by a three-stage **DeepEval** suite judged by a larger model than the generator,
   plus judge-free checks of citations and refusals — see [Evaluation & results](#evaluation--results).
 - **Fully dependency-injected.** LLM, retriever, reranker, and checkpointer are all swappable,
-  so all 151 tests run against fakes in ~20 seconds with no API calls.
+  so all 157 tests run against fakes in ~20 seconds with no API calls.
 
 ## Tech stack
 
@@ -103,7 +106,7 @@ LangGraph `StateGraph`:
 | Tracing | **LangSmith** | Per-node traces from UI, API, CLI and evals, with outcome and 👍/👎 feedback |
 | RAG evaluation | **DeepEval** (judge: Groq `openai/gpt-oss-120b`) | Retrieval, generation and end-to-end metrics as pytest tests |
 | API / UI | **FastAPI** / **Streamlit** | HTTP wrapper around the graph / self-contained chat UI |
-| Testing | **pytest** + **ruff** | 151 tests built on fakes (`FakeLLM`, `FakeCohereClient`) and temporary Chroma stores |
+| Testing | **pytest** + **ruff** | 157 tests built on fakes (`FakeLLM`, `FakeCohereClient`) and temporary Chroma stores |
 | Containers | **Docker** / Compose | `api` + `ui` services and a one-off `ingest` profile from one image |
 
 ## Project structure
@@ -132,7 +135,7 @@ policyguard/
 │   ├── test_retrieval.py            #   stage 1: Contextual Recall + Precision
 │   ├── test_generation.py           #   stage 2: Faithfulness + Answer Relevancy (ideal context)
 │   └── test_pipeline.py             #   stage 3: RAG triad + citation and refusal checks, full app
-└── tests/                           # 151 unit tests, one file per module
+└── tests/                           # 157 unit tests, one file per module
 ```
 
 ## Getting started
@@ -321,21 +324,21 @@ pytest
 ```
 
 Both run on every push via [GitHub Actions](.github/workflows/ci.yml). `pytest` collects only
-`tests/`: 151 tests, ~20 seconds, zero live API calls (LangSmith tracing is forced off in
+`tests/`: 157 tests, ~20 seconds, zero live API calls (LangSmith tracing is forced off in
 `tests/conftest.py`). The DeepEval suite in `evals/` runs separately.
 
 | File | Tests | Covers |
 | --- | --- | --- |
-| `test_orchestration.py` | 47 | Every node and routing decision, history resolution, full-graph interrupt/resume via `FakeLLM` |
+| `test_orchestration.py` | 51 | Every node and routing decision, history resolution, full-graph interrupt/resume via `FakeLLM` |
 | `test_pdf_ingestion.py` | 21 | PDF topic chunking + window fallback, sidecar validation, guessed defaults |
-| `test_observability.py` | 17 | Trace labels, outcome classification, feedback, no-op when tracing is off |
+| `test_observability.py` | 18 | Trace labels, outcome classification, feedback, no-op when tracing is off |
 | `test_pdf_structure.py` | 12 | PDF heading recovery and cleanup, word-boundary splitting |
 | `test_retrieval.py` | 9 | BM25, RRF fusion, Cohere reranker (fake client) |
 | `test_ui_errors.py` | 9 | Groq/Cohere errors → friendly UI messages |
 | `test_chunker.py` | 8 | Markdown hierarchical chunking, parent/child linking |
 | `test_chain.py` | 5 | Context deduping, prompt construction |
 | `test_citations.py` | 5 | Citation parsing (incl. fullwidth `【source: …】`) + validation |
-| `test_streaming.py` | 9 | Progress labels; a rejected draft never reaches the caller (real graph, `FakeLLM`) |
+| `test_streaming.py` | 10 | Progress labels; a rejected draft never reaches the caller (real graph, `FakeLLM`) |
 | `test_dataset.py` | 4 | Golden dataset integrity |
 | `test_vectorstore.py` | 2 | `delete_document` |
 | `test_api_streaming.py` | 3 | `/ask/stream`: only the checked answer is sent, no token for `needs_review`, errors |
@@ -355,6 +358,7 @@ latency — so a wrong answer can be traced to retrieval, grading or generation.
 | Source | tags + metadata | `entrypoint`: `ui` / `api` / `cli` / `eval`; `environment`: `POLICYGUARD_ENV` |
 | How it ended | feedback `outcome` | `answered`, `cannot_answer`, `escalated`, `human_reviewed`, `greeting`, `out_of_scope`, `clarification` |
 | Self-correction | feedback `retries` | generation attempts beyond the first |
+| Second search | feedback `requeries` | `1` if the first search found nothing relevant and `requery` searched again (sent for every run that searched) |
 | Citation problems | feedback `invalid_citations` | citations to sections that weren't retrieved |
 | User rating | feedback `user_score` | 👍 = 1 / 👎 = 0 from the Streamlit UI |
 

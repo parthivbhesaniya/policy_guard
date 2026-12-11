@@ -40,6 +40,11 @@ def test_stage_label_nothing_relevant_is_silent():
     assert stage_label("grade_documents", {"graded_documents": []}, attempts=0) is None
 
 
+def test_stage_label_requery_says_searching_again():
+    label = stage_label("requery", {"search_query": "x", "requery_count": 1}, attempts=0)
+    assert label == "No relevant excerpts found, searching again with different wording..."
+
+
 # --- stream_graph over a real graph ---------------------------------------------------------
 
 

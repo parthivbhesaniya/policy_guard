@@ -1,7 +1,7 @@
 """Nodes and routing functions for the LangGraph orchestrator.
 
-Flow: rewrite_query -> retrieve -> grade_documents -> (cannot_answer | generate) ->
-verify_answer -> (generate [retry] | escalate_to_human | end).
+Flow: rewrite_query -> retrieve -> grade_documents -> (generate | requery -> retrieve [once] |
+cannot_answer); generate -> verify_answer -> (generate [retry] | escalate_to_human | end).
 
 Parsing helpers (parse_relevant_indices, parse_verification, build_revision_note,
 _apply_human_decision) are split out from the node functions that call the LLM / pause the
@@ -32,6 +32,8 @@ from policyguard.retrieval.hybrid import HybridRetriever
 from policyguard.retrieval.reranker import CohereReranker
 
 MAX_RETRIES = 2
+# Extra searches with different wording when a search finds nothing relevant, before giving up.
+MAX_REQUERIES = 1
 
 # GraphState is checkpointed (serialized to SQLite), so it stores plain dicts rather than the
 # ContextBlock/Citation dataclasses those checkpoints wouldn't otherwise recognize -- these
@@ -110,6 +112,20 @@ Problems found:
 Write a corrected answer. Remove or fix every problem listed, keep only claims directly \
 supported by the policy excerpts above, and cite only sources shown above. Reply with only the \
 corrected answer."""
+
+REQUERY_PROMPT_TEMPLATE = """An employee asked a question about the company's internal HR and IT \
+policy documents, but the search query below found no relevant policy excerpts.
+
+Question: {question}
+Search query that found nothing relevant: {failed_query}
+Sections it found, none of them relevant: {sections}
+
+Write ONE different search query for the same question. Use the wording a formal HR policy \
+document would likely use (e.g. "earned leave" rather than "vacation days", "separation" or \
+"resignation" rather than "quitting"), or make it broader if the previous query was too narrow. \
+Don't change what is being asked, and don't repeat the previous query.
+
+Return ONLY the new search query, with no explanation or quotation marks."""
 
 # Used when the verifier's reply couldn't be parsed, so there's no specific claim to point at.
 GENERIC_REVISION_PROBLEM = "The previous answer could not be confirmed as fully supported by the excerpts."
@@ -291,9 +307,15 @@ def retrieve(
     k: int = 4,
     fetch_k: int | None = None,
 ) -> dict:
-    """Hybrid (dense + BM25) retrieval, optionally reranked down to `k` before grading."""
+    """Hybrid (dense + BM25) retrieval, optionally reranked down to `k` before grading.
+
+    Searches with `search_query` (set by `requery` after a failed search) when there is one, but
+    always reranks against the user's actual question, `rewritten_query`: the alternative wording
+    is only a way to find candidates, and grading judges them against the real question anyway.
+    """
     fetch_k = fetch_k or max(k * 3, 10)
-    candidates = retriever.retrieve(state["rewritten_query"], k=fetch_k)
+    query = state.get("search_query") or state["rewritten_query"]
+    candidates = retriever.retrieve(query, k=fetch_k)
 
     if reranker is not None and candidates:
         candidates = reranker.rerank(state["rewritten_query"], candidates, top_k=k)
@@ -354,7 +376,28 @@ def grade_documents(state: GraphState, llm: BaseChatModel) -> dict:
 
 
 def route_after_grading(state: GraphState) -> str:
-    return "generate" if state["graded_documents"] else "cannot_answer"
+    if state["graded_documents"]:
+        return "generate"
+    if state.get("requery_count", 0) < MAX_REQUERIES:
+        return "requery"
+    return "cannot_answer"
+
+
+def requery(state: GraphState, llm: BaseChatModel) -> dict:
+    """Writes a differently-worded search query after a search found nothing relevant (e.g. the
+    policy says "earned leave" where the employee said "vacation"). Only `retrieve` uses it;
+    grading and generation keep answering the user's actual question."""
+    failed_query = state.get("search_query") or state["rewritten_query"]
+    sections = ", ".join(d["section"] for d in state.get("documents", [])) or "none"
+    prompt = REQUERY_PROMPT_TEMPLATE.format(
+        question=state["rewritten_query"], failed_query=failed_query, sections=sections
+    )
+    new_query = _invoke_text(llm, "You write search queries for a policy document search.", prompt)
+    new_query = new_query.strip().strip('"')
+    return {
+        "search_query": new_query or failed_query,
+        "requery_count": state.get("requery_count", 0) + 1,
+    }
 
 
 def cannot_answer(state: GraphState) -> dict:

@@ -83,8 +83,11 @@ def outcome_of(result: dict) -> str:
 
 def outcome_feedback(result: dict) -> list[dict]:
     """Feedback entries describing a finished run. Retry/citation counts only exist when an answer
-    was actually generated, so they're left out for greetings, refusals, etc."""
+    was actually generated, so they're left out for greetings, refusals, etc. `requeries` is sent
+    for every run that searched the policies, so how often the extra search fires can be tracked."""
     feedback = [{"key": "outcome", "value": outcome_of(result)}]
+    if result.get("documents") or result.get("requery_count"):
+        feedback.append({"key": "requeries", "score": result.get("requery_count", 0)})
     attempts = result.get("retry_count", 0)
     if attempts:
         feedback.append({"key": "retries", "score": attempts - 1})
