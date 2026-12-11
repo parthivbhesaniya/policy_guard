@@ -22,6 +22,9 @@ class GraphState(TypedDict):
     # standalone search query -- it is deliberately NOT passed to `generate`, so every answer
     # still comes only from retrieved, graded policy excerpts rather than conversational memory.
     history: list[dict]
+    # Set by `rewrite_query`: "policy_question", "greeting", "out_of_scope" or "clarification".
+    # `route_after_rewrite` routes on it; LangSmith's `outcome` feedback reads it too.
+    intent: str
     rewritten_query: str
     # What `retrieve` actually searches for. Empty until `requery` writes an alternative search
     # after a search found nothing relevant; `retrieve` falls back to `rewritten_query` when

@@ -93,6 +93,7 @@ def initial_state(question: str, history: list[dict] | None = None) -> GraphStat
     return GraphState(
         question=question,
         history=history or [],
+        intent="",
         rewritten_query="",
         search_query="",
         requery_count=0,

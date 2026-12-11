@@ -46,8 +46,10 @@ Policy docs (`data/policies/*.md`, `*.pdf`) are chunked into parent/child sectio
 Chroma, with a BM25 index built over the same child chunks. Each question then runs through a
 LangGraph `StateGraph`:
 
-- `rewrite_query` resolves follow-ups into a standalone query. Its outgoing edge also checks
-  intent, so greetings, off-topic and overly vague questions are answered without retrieval.
+- `rewrite_query` classifies the message's intent and resolves follow-ups into a standalone
+  query, in one LLM call (plain greetings and exact vague phrases like "help" skip it via regex).
+  Greetings, off-topic and overly vague messages are answered without retrieval; when in doubt,
+  a message counts as a policy question, so a real question is never turned away.
 - `retrieve` runs dense + BM25 search, fuses the results, and reranks them with Cohere.
 - `grade_documents` drops irrelevant excerpts. If nothing survives, `requery` writes a
   differently-worded search (e.g. "earned leave" for "vacation") and `retrieve` searches once
@@ -66,7 +68,8 @@ LangGraph `StateGraph`:
   child chunks used for retrieval.
 - **Intent routing before retrieval.** Greetings (including self-introductions like *"my name is
   Harshil"* → *"Hi Harshil!"*), off-topic questions, and vague ones (*"tell me the policy"*) get
-  an instant reply instead of a search.
+  a direct reply instead of a search. The same LLM call that rewrites the query decides the
+  intent, so it costs nothing extra; it scored 32 / 32 on the routing eval.
 - **Hybrid retrieval.** Dense (Chroma) and BM25 keyword search are fused with Reciprocal Rank
   Fusion, then reranked by Cohere, so an exact keyword match doesn't lose to a
   similar-but-wrong chunk.
@@ -89,7 +92,7 @@ LangGraph `StateGraph`:
   is scored by a three-stage **DeepEval** suite judged by a larger model than the generator,
   plus judge-free checks of citations and refusals — see [Evaluation & results](#evaluation--results).
 - **Fully dependency-injected.** LLM, retriever, reranker, and checkpointer are all swappable,
-  so all 157 tests run against fakes in ~20 seconds with no API calls.
+  so all 168 tests run against fakes in ~20 seconds with no API calls.
 
 ## Tech stack
 
@@ -106,7 +109,7 @@ LangGraph `StateGraph`:
 | Tracing | **LangSmith** | Per-node traces from UI, API, CLI and evals, with outcome and 👍/👎 feedback |
 | RAG evaluation | **DeepEval** (judge: Groq `openai/gpt-oss-120b`) | Retrieval, generation and end-to-end metrics as pytest tests |
 | API / UI | **FastAPI** / **Streamlit** | HTTP wrapper around the graph / self-contained chat UI |
-| Testing | **pytest** + **ruff** | 157 tests built on fakes (`FakeLLM`, `FakeCohereClient`) and temporary Chroma stores |
+| Testing | **pytest** + **ruff** | 168 tests built on fakes (`FakeLLM`, `FakeCohereClient`) and temporary Chroma stores |
 | Containers | **Docker** / Compose | `api` + `ui` services and a one-off `ingest` profile from one image |
 
 ## Project structure
@@ -124,7 +127,7 @@ policyguard/
 │   │                                # ingest.py (CLI: ingest / raw retrieval query)
 │   ├── generation/                  # Baseline linear chain: chain.py, prompts.py, citations.py, ask.py (CLI)
 │   ├── retrieval/                   # bm25.py, hybrid.py (RRF), reranker.py (Cohere)
-│   ├── orchestration/               # state.py, nodes.py (nodes, intent checks, routing), graph.py,
+│   ├── orchestration/               # state.py, nodes.py (nodes, intent routing), graph.py, streaming.py,
 │   │                                # ask.py (CLI), resolve.py (CLI: resume a paused thread)
 │   ├── evaluation/                  # dataset.py (golden set loader), deepeval_judge.py (Groq judge)
 │   ├── observability.py             # LangSmith trace labels, outcome + 👍/👎 feedback
@@ -134,8 +137,9 @@ policyguard/
 │   ├── conftest.py                  #   shared fixtures: judge, store, retriever, reranker, generator
 │   ├── test_retrieval.py            #   stage 1: Contextual Recall + Precision
 │   ├── test_generation.py           #   stage 2: Faithfulness + Answer Relevancy (ideal context)
-│   └── test_pipeline.py             #   stage 3: RAG triad + citation and refusal checks, full app
-└── tests/                           # 157 unit tests, one file per module
+│   ├── test_pipeline.py             #   stage 3: RAG triad + citation and refusal checks, full app
+│   └── test_routing.py              #   intent routing (judge-free) vs the old regex router
+└── tests/                           # 168 unit tests, one file per module
 ```
 
 ## Getting started
@@ -324,12 +328,12 @@ pytest
 ```
 
 Both run on every push via [GitHub Actions](.github/workflows/ci.yml). `pytest` collects only
-`tests/`: 157 tests, ~20 seconds, zero live API calls (LangSmith tracing is forced off in
+`tests/`: 168 tests, ~20 seconds, zero live API calls (LangSmith tracing is forced off in
 `tests/conftest.py`). The DeepEval suite in `evals/` runs separately.
 
 | File | Tests | Covers |
 | --- | --- | --- |
-| `test_orchestration.py` | 51 | Every node and routing decision, history resolution, full-graph interrupt/resume via `FakeLLM` |
+| `test_orchestration.py` | 61 | Every node and routing decision, history resolution, full-graph interrupt/resume via `FakeLLM` |
 | `test_pdf_ingestion.py` | 21 | PDF topic chunking + window fallback, sidecar validation, guessed defaults |
 | `test_observability.py` | 18 | Trace labels, outcome classification, feedback, no-op when tracing is off |
 | `test_pdf_structure.py` | 12 | PDF heading recovery and cleanup, word-boundary splitting |
@@ -338,7 +342,7 @@ Both run on every push via [GitHub Actions](.github/workflows/ci.yml). `pytest` 
 | `test_chunker.py` | 8 | Markdown hierarchical chunking, parent/child linking |
 | `test_chain.py` | 5 | Context deduping, prompt construction |
 | `test_citations.py` | 5 | Citation parsing (incl. fullwidth `【source: …】`) + validation |
-| `test_streaming.py` | 10 | Progress labels; a rejected draft never reaches the caller (real graph, `FakeLLM`) |
+| `test_streaming.py` | 11 | Progress labels; a rejected draft never reaches the caller (real graph, `FakeLLM`) |
 | `test_dataset.py` | 4 | Golden dataset integrity |
 | `test_vectorstore.py` | 2 | `delete_document` |
 | `test_api_streaming.py` | 3 | `/ask/stream`: only the checked answer is sent, no token for `needs_review`, errors |
@@ -400,6 +404,14 @@ Stage 3 also runs two judge-free checks. Each answerable question must cite its 
 and nothing outside the retrieved context. Each of the 12 unanswerable questions must be declined
 with no citations. These checks were added after the 2026-10-02 run, so they aren't in the table
 yet.
+
+**Intent routing** ([test_routing.py](evals/test_routing.py), judge-free) runs 32 labelled
+messages from [routing_golden.json](data/eval/routing_golden.json) (greetings, off-topic, vague,
+and tricky policy questions such as "can I watch a movie during office hours") through
+`rewrite_query`. On 2026-12-11 the LLM router got **32 / 32**; the regex router it replaced got
+17 / 32, sending every off-topic, vague and chatty message it missed into a full policy search.
+Neither turned a real policy question away, which is the mistake that matters most: all 37
+answerable golden questions route to the search.
 
 **Before/after: fixed windows → topic chunks.** The first run used ~2,000-char fixed `Part N`
 windows that mixed several topics. Rebuilding the PDF chunker around the document's headings

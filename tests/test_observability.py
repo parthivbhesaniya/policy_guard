@@ -41,6 +41,7 @@ def tracing_off(monkeypatch):
 def _state(**overrides) -> dict:
     state = {
         "question": "how many casual leaves do I get",
+        "intent": "policy_question",
         "rewritten_query": "casual leave entitlement",
         "documents": [{"doc_id": "d", "section": "Part 33", "text": "..."}],
         "graded_documents": [{"doc_id": "d", "section": "Part 33", "text": "..."}],
@@ -97,12 +98,12 @@ def test_run_config_gives_every_run_its_own_id_and_defaults_env_to_local(monkeyp
     [
         ({"__interrupt__": [{"value": {"draft_answer": "..."}}]}, "escalated"),
         (_state(human_reviewed=True), "human_reviewed"),
-        (_state(question="hello", rewritten_query="hello", documents=[], graded_documents=[], retry_count=0), "greeting"),
+        (_state(question="hello", rewritten_query="hello", intent="greeting", documents=[], graded_documents=[], retry_count=0), "greeting"),
         (
-            _state(question="what is the capital of France", rewritten_query="what is the capital of France", documents=[], graded_documents=[], retry_count=0),
+            _state(question="what is the capital of France", rewritten_query="what is the capital of France", intent="out_of_scope", documents=[], graded_documents=[], retry_count=0),
             "out_of_scope",
         ),
-        (_state(question="policy", rewritten_query="policy", documents=[], graded_documents=[], retry_count=0), "clarification"),
+        (_state(question="policy", rewritten_query="policy", intent="clarification", documents=[], graded_documents=[], retry_count=0), "clarification"),
         (_state(graded_documents=[], retry_count=0), "cannot_answer"),
         (_state(documents=[], graded_documents=[], retry_count=0), "cannot_answer"),
         (_state(), "answered"),
@@ -133,7 +134,7 @@ def test_outcome_feedback_counts_requeries_for_runs_that_searched():
 
 
 def test_outcome_feedback_omits_generation_counts_when_nothing_was_generated():
-    state = _state(question="hi", rewritten_query="hi", documents=[], graded_documents=[], retry_count=0)
+    state = _state(question="hi", rewritten_query="hi", intent="greeting", documents=[], graded_documents=[], retry_count=0)
 
     assert observability.outcome_feedback(state) == [{"key": "outcome", "value": "greeting"}]
 

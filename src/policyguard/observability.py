@@ -74,7 +74,7 @@ def outcome_of(result: dict) -> str:
     if result.get("human_reviewed"):
         return "human_reviewed"
     if not result.get("documents"):
-        route = nodes.route_after_rewrite({"question": result.get("question", ""), "rewritten_query": result.get("rewritten_query", "")})
+        route = nodes.route_after_rewrite(result)
         return _ROUTE_OUTCOMES.get(route, "cannot_answer")
     if not result.get("graded_documents"):
         return "cannot_answer"

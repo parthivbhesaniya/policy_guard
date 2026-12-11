@@ -1,5 +1,12 @@
 from langgraph.checkpoint.memory import InMemorySaver
-from test_orchestration import GRADE_ALL, GROUNDED, NOT_GROUNDED, FakeLLM, _build_test_store
+from test_orchestration import (
+    GRADE_ALL,
+    GROUNDED,
+    NOT_GROUNDED,
+    FakeLLM,
+    _build_test_store,
+    rewrite_reply,
+)
 
 from policyguard.orchestration import nodes
 from policyguard.orchestration.graph import build_graph, initial_state
@@ -36,6 +43,11 @@ def test_stage_label_passed_verification_is_silent():
     assert stage_label("verify_answer", {"grounded": True}, attempts=1) is None
 
 
+def test_stage_label_after_rewrite_depends_on_intent():
+    assert stage_label("rewrite_query", {"intent": "policy_question"}, attempts=0) == "Searching policy documents..."
+    assert stage_label("rewrite_query", {"intent": "out_of_scope"}, attempts=0) is None
+
+
 def test_stage_label_nothing_relevant_is_silent():
     assert stage_label("grade_documents", {"graded_documents": []}, attempts=0) is None
 
@@ -51,7 +63,7 @@ def test_stage_label_requery_says_searching_again():
 def test_rejected_draft_never_appears_in_any_event_before_the_result(tmp_path):
     llm = FakeLLM(
         [
-            "how much leave do interns get",  # rewrite_query
+            rewrite_reply("how much leave do interns get"),  # rewrite_query
             GRADE_ALL,  # grade_documents
             REJECTED_DRAFT,  # generate (attempt 1) -- fails verification
             NOT_GROUNDED,  # verify_answer
@@ -75,7 +87,7 @@ def test_rejected_draft_never_appears_in_any_event_before_the_result(tmp_path):
 
 
 def test_stage_labels_follow_the_graph_in_order(tmp_path):
-    llm = FakeLLM(["how much leave do I get", GRADE_ALL, VERIFIED_ANSWER, GROUNDED])
+    llm = FakeLLM([rewrite_reply("how much leave do I get"), GRADE_ALL, VERIFIED_ANSWER, GROUNDED])
 
     events = _events(tmp_path, llm)
 
@@ -88,7 +100,7 @@ def test_stage_labels_follow_the_graph_in_order(tmp_path):
 
 
 def test_escalation_yields_interrupt_result(tmp_path):
-    llm = FakeLLM(["rewritten", GRADE_ALL, "draft 1", NOT_GROUNDED, "draft 2", NOT_GROUNDED])
+    llm = FakeLLM([rewrite_reply("rewritten"), GRADE_ALL, "draft 1", NOT_GROUNDED, "draft 2", NOT_GROUNDED])
 
     events = _events(tmp_path, llm)
 
@@ -100,8 +112,6 @@ def test_escalation_yields_interrupt_result(tmp_path):
 def test_greeting_yields_responding_then_result(tmp_path):
     events = _events(tmp_path, FakeLLM([]), question="hi")
 
-    assert [e.label for e in events if isinstance(e, StageEvent)] == [
-        "Searching policy documents...",
-        "Responding...",
-    ]
+    # No "Searching policy documents..." -- a greeting never searches.
+    assert [e.label for e in events if isinstance(e, StageEvent)] == ["Responding..."]
     assert "PolicyGuard" in events[-1].result["answer"]

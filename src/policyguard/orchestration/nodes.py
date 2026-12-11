@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -51,23 +52,41 @@ def _block_from_dict(data: dict) -> ContextBlock:
 def _citation_to_dict(citation: Citation) -> dict:
     return {"doc_id": citation.doc_id, "section": citation.section}
 
-REWRITE_PROMPT = """Rewrite the employee's latest question below into a clear, specific, \
-standalone search query for retrieving relevant sections from the company's internal HR \
-documents.
+REWRITE_PROMPT = """You handle the first step for PolicyGuard, an assistant that answers \
+employees' questions from the company's internal HR and IT policy documents. For the employee's \
+latest message below, do two things.
 
-Keep it short, and preserve any specific nouns, names, or entities already in the question --
-do not add generic words like "policy" unless the question is already specifically about a
-policy's rules (e.g. don't turn "what is the company name" into "company name policy"; that
-changes what's being asked for). If the latest question is already clear and specific on its
-own, return it unchanged.
+1. Classify its intent as exactly one of:
+- "policy_question": anything about working at the company -- leave, pay, benefits, hiring,
+  contracts, notice periods, conduct, office rules, IT, travel, expenses, who approves what --
+  even if the documents might not cover it, and even if it's phrased casually or mentions
+  something unusual (e.g. "can I watch a movie during office hours" is a policy question).
+- "greeting": a greeting, thanks, goodbye, or a question about the assistant itself, with no
+  policy question in it (e.g. "hi", "thanks, that helps", "who are you").
+- "out_of_scope": clearly unrelated to working at the company -- general knowledge, trivia,
+  news, coding help, recipes, creative writing (e.g. "who is the prime minister of India",
+  "write me a poem").
+- "clarification": about policies, but too vague to search for any specific topic (e.g. "tell
+  me everything", "what are the rules").
+When in doubt, choose "policy_question". Sending an off-topic message to the policy search
+costs little, but calling a real policy question off-topic loses the employee's answer.
+
+2. Rewrite it into a clear, specific, standalone search query for retrieving relevant sections
+from the policy documents. Keep it short, and preserve any specific nouns, names, or entities
+already in the question -- do not add generic words like "policy" unless the question is
+already specifically about a policy's rules (e.g. don't turn "what is the company name" into
+"company name policy"; that changes what's being asked for). If the latest question is already
+clear and specific on its own, keep it unchanged.
 
 If the latest question refers back to the conversation so far (e.g. "this", "that", "it", "the
 same policy", "what about interns"), use the conversation to make the rewritten query stand on
 its own -- e.g. a conversation about the annual leave policy followed by "does this apply to
-interns" should become "does the annual leave policy apply to interns". Only use the
-conversation to resolve such references; don't pull in unrelated details from earlier turns.
+interns" should become "does the annual leave policy apply to interns" (a policy_question).
+Only use the conversation to resolve such references; don't pull in unrelated details from
+earlier turns.
 
-Return ONLY the rewritten query, with no explanation or quotation marks."""
+Return ONLY a JSON object, with no other text, in this form:
+{"intent": "policy_question", "rewritten_query": "<the rewritten query>"}"""
 
 GRADE_PROMPT_TEMPLATE = """You are grading whether policy excerpts are relevant to a question.
 
@@ -182,11 +201,6 @@ def extract_name_introduction(text: str) -> str | None:
     return " ".join(part.capitalize() for part in name.split())
 
 
-_OUT_OF_SCOPE_REGEX = re.compile(
-    r"\b(capital\s+of|weather\s+in|recipe|joke|coding|python\s+script|binary\s+search|calculate|math|who\s+won|president\s+of|movie|song)\b",
-    re.IGNORECASE,
-)
-
 _AMBIGUOUS_QUERIES = {
     "policy", "policies", "what is the policy", "tell me the policy", "show me policy",
     "tell me about policy", "help", "information", "details"
@@ -206,14 +220,6 @@ def is_greeting(text: str) -> bool:
     return False
 
 
-def is_out_of_scope(text: str) -> bool:
-    cleaned = text.strip().lower()
-    words = set(re.findall(r"\b\w+\b", cleaned))
-    if _OUT_OF_SCOPE_REGEX.search(cleaned) and not words.intersection(_POLICY_KEYWORDS):
-        return True
-    return False
-
-
 def is_ambiguous(text: str) -> bool:
     cleaned = text.strip().lower().strip("?.!")
     if cleaned in _AMBIGUOUS_QUERIES:
@@ -224,19 +230,46 @@ def is_ambiguous(text: str) -> bool:
     return False
 
 
-def classify_intent(text: str) -> str:
+Intent = Literal["policy_question", "greeting", "out_of_scope", "clarification"]
+
+
+class RewriteResult(BaseModel):
+    intent: Intent
+    rewritten_query: str = ""
+
+
+def fast_intent(text: str) -> Intent | None:
+    """Regex shortcuts for the two cases they get reliably right -- plain greetings (incl. "my
+    name is ...") and exact vague phrases like "policy" or "help" -- so those skip the LLM call.
+    Everything else, off-topic questions included, is classified by the LLM in rewrite_query."""
     if is_greeting(text):
-        return "handle_greeting"
-    if is_out_of_scope(text):
-        return "handle_out_of_scope"
+        return "greeting"
     if is_ambiguous(text):
-        return "handle_clarification"
-    return "retrieve"
+        return "clarification"
+    return None
+
+
+def parse_rewrite(raw_text: str, question: str) -> RewriteResult:
+    """Fails toward search: an unparseable reply is treated as a policy question about the
+    original wording, since a real question wrongly sent away would lose its answer, while an
+    off-topic one wrongly searched is still caught by grading and cannot_answer."""
+    try:
+        result = RewriteResult.model_validate(_extract_json(raw_text))
+    except ValidationError:
+        return RewriteResult(intent="policy_question", rewritten_query=question)
+    result.rewritten_query = result.rewritten_query.strip().strip('"') or question
+    return result
+
+
+_INTENT_ROUTES = {
+    "greeting": "handle_greeting",
+    "out_of_scope": "handle_out_of_scope",
+    "clarification": "handle_clarification",
+}
 
 
 def route_after_rewrite(state: GraphState) -> str:
-    query = state.get("rewritten_query") or state["question"]
-    return classify_intent(query)
+    return _INTENT_ROUTES.get(state.get("intent"), "retrieve")
 
 
 def handle_greeting(state: GraphState) -> dict:
@@ -291,13 +324,16 @@ def handle_clarification(state: GraphState) -> dict:
 
 
 def rewrite_query(state: GraphState, llm: BaseChatModel) -> dict:
+    """Classifies the message's intent and rewrites it into a standalone search query, in one
+    LLM call (or none, for the regex shortcuts in `fast_intent`)."""
     raw_q = state["question"]
-    if is_greeting(raw_q) or is_out_of_scope(raw_q) or is_ambiguous(raw_q):
-        return {"rewritten_query": raw_q}
+    shortcut = fast_intent(raw_q)
+    if shortcut is not None:
+        return {"intent": shortcut, "rewritten_query": raw_q}
     history_block = _format_history(state.get("history", []))
     user_prompt = f"{history_block}Latest question: {raw_q}"
-    rewritten = _invoke_text(llm, REWRITE_PROMPT, user_prompt).strip().strip('"')
-    return {"rewritten_query": rewritten or raw_q}
+    result = parse_rewrite(_invoke_text(llm, REWRITE_PROMPT, user_prompt), raw_q)
+    return {"intent": result.intent, "rewritten_query": result.rewritten_query}
 
 
 def retrieve(

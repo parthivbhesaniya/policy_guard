@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -32,7 +33,11 @@ def _sample_doc() -> PolicyDocument:
     )
 
 
-# Scripted grader/verifier replies, in the JSON format those nodes now expect.
+# Scripted rewrite/grader/verifier replies, in the JSON format those nodes expect.
+def rewrite_reply(query: str, intent: str = "policy_question") -> str:
+    return json.dumps({"intent": intent, "rewritten_query": query})
+
+
 GRADE_ALL = '{"relevant": [0, 1]}'
 GRADE_NONE = '{"relevant": []}'
 GROUNDED = '{"grounded": true, "unsupported_claims": []}'
@@ -90,7 +95,7 @@ def test_initial_state_accepts_history():
 
 
 def test_rewrite_query_without_history_omits_conversation_block():
-    llm = FakeLLM(["rewritten"])
+    llm = FakeLLM([rewrite_reply("rewritten")])
     state = initial_state("what is the leave policy")
 
     nodes.rewrite_query(state, llm=llm)
@@ -101,7 +106,7 @@ def test_rewrite_query_without_history_omits_conversation_block():
 
 
 def test_rewrite_query_includes_history_in_prompt():
-    llm = FakeLLM(["rewritten"])
+    llm = FakeLLM([rewrite_reply("rewritten")])
     history = [{"question": "what is the leave policy", "answer": "Employees get 18 earned leaves."}]
     state = initial_state("does this apply to interns", history=history)
 
@@ -299,7 +304,7 @@ def test_graph_passes_history_into_rewrite_query_prompt(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "does the annual leave policy apply to interns",  # rewrite_query
+            rewrite_reply("does the annual leave policy apply to interns"),  # rewrite_query
             GRADE_NONE,  # grade_documents: nothing relevant, keeps the test short
             "intern leave entitlement",  # requery
             GRADE_NONE,  # grade_documents (second search): still nothing
@@ -320,7 +325,7 @@ def test_graph_happy_path_ends_grounded(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "how much annual leave and carryover is allowed",  # rewrite_query
+            rewrite_reply("how much annual leave and carryover is allowed"),  # rewrite_query
             GRADE_ALL,  # grade_documents: keep everything
             "Employees carry over up to 5 days. [source: sample-policy, Annual Leave]",  # generate
             GROUNDED,  # verify_answer
@@ -341,7 +346,7 @@ def test_graph_no_relevant_documents_routes_to_cannot_answer(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "unrelated rewritten query",  # rewrite_query
+            rewrite_reply("unrelated rewritten query"),  # rewrite_query
             GRADE_NONE,  # grade_documents: nothing relevant
             "quantum computing usage rules",  # requery
             GRADE_NONE,  # grade_documents (second search): still nothing
@@ -361,7 +366,7 @@ def test_graph_requery_finds_relevant_excerpts_then_answers(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "how many vacation days roll over",  # rewrite_query
+            rewrite_reply("how many vacation days roll over"),  # rewrite_query
             GRADE_NONE,  # grade_documents: first search found nothing relevant
             "annual leave carryover rules",  # requery
             GRADE_ALL,  # grade_documents (second search)
@@ -388,7 +393,7 @@ def test_graph_retries_generation_after_failed_verification_then_succeeds(tmp_pa
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "rewritten query",  # rewrite_query
+            rewrite_reply("rewritten query"),  # rewrite_query
             GRADE_ALL,  # grade_documents
             "an ungrounded first answer",  # generate (attempt 1)
             NOT_GROUNDED,  # verify_answer (attempt 1)
@@ -411,7 +416,7 @@ def test_retry_prompt_contains_previous_answer_and_verifier_feedback(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "rewritten query",  # rewrite_query
+            rewrite_reply("rewritten query"),  # rewrite_query
             GRADE_ALL,  # grade_documents
             "Interns get 10 days of leave. [source: sample-policy, Intern Leave]",  # generate (attempt 1)
             NOT_GROUNDED,  # verify_answer (attempt 1)
@@ -439,7 +444,7 @@ def test_garbled_verifier_reply_does_not_pass_the_answer(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "rewritten query",  # rewrite_query
+            rewrite_reply("rewritten query"),  # rewrite_query
             GRADE_ALL,  # grade_documents
             "answer attempt 1",  # generate
             "Looks fine to me!",  # verify: unparseable -> treated as NOT grounded
@@ -461,7 +466,7 @@ def test_graph_pauses_for_human_review_after_exhausting_retries(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "rewritten query",  # rewrite_query
+            rewrite_reply("rewritten query"),  # rewrite_query
             GRADE_ALL,  # grade_documents
             "answer attempt 1",  # generate
             NOT_GROUNDED,  # verify
@@ -490,7 +495,7 @@ def test_resume_approve_keeps_draft_answer(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "rewritten query",
+            rewrite_reply("rewritten query"),
             GRADE_ALL,
             "answer attempt 1",
             NOT_GROUNDED,
@@ -513,7 +518,7 @@ def test_resume_edit_replaces_answer(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "rewritten query",
+            rewrite_reply("rewritten query"),
             GRADE_ALL,
             "answer attempt 1",
             NOT_GROUNDED,
@@ -537,7 +542,7 @@ def test_resume_reject_returns_cannot_answer_message(tmp_path):
     store = _build_test_store(tmp_path)
     llm = FakeLLM(
         [
-            "rewritten query",
+            rewrite_reply("rewritten query"),
             GRADE_ALL,
             "answer attempt 1",
             NOT_GROUNDED,
@@ -604,7 +609,7 @@ def test_graph_greets_user_by_name_without_retrieval(tmp_path):
 
 def test_out_of_scope_routing(tmp_path):
     store = _build_test_store(tmp_path)
-    llm = FakeLLM(["what is the capital of France"])
+    llm = FakeLLM([rewrite_reply("what is the capital of France", intent="out_of_scope")])
     app = build_graph(store, llm=llm)
     result = app.invoke(initial_state("what is the capital of France"))
 
@@ -622,3 +627,82 @@ def test_ambiguity_clarification_routing(tmp_path):
     assert "question is very broad" in result["answer"]
     assert result["grounded"] is True
     assert result["citations"] == []
+
+
+# --- intent routing: regex shortcuts + one LLM call --------------------------------------
+
+
+def test_fast_intent_shortcuts_greetings_and_exact_vague_phrases():
+    assert nodes.fast_intent("hi") == "greeting"
+    assert nodes.fast_intent("my name is harshil") == "greeting"
+    assert nodes.fast_intent("policy") == "clarification"
+    assert nodes.fast_intent("help") == "clarification"
+
+
+def test_fast_intent_leaves_everything_else_to_the_llm():
+    # Off-topic questions no longer have a regex shortcut -- the LLM classifies them.
+    assert nodes.fast_intent("what is the capital of France") is None
+    assert nodes.fast_intent("hey, how many sick days do I get") is None
+    assert nodes.fast_intent("can I watch a movie during office hours") is None
+
+
+def test_parse_rewrite_valid():
+    result = nodes.parse_rewrite('{"intent": "out_of_scope", "rewritten_query": "poem about cats"}', "q")
+    assert result.intent == "out_of_scope"
+    assert result.rewritten_query == "poem about cats"
+
+
+def test_parse_rewrite_garbage_falls_back_to_policy_question_with_original_wording():
+    result = nodes.parse_rewrite("annual leave carryover rules", "how much leave carries over")
+    assert result.intent == "policy_question"
+    assert result.rewritten_query == "how much leave carries over"
+
+
+def test_parse_rewrite_unknown_intent_falls_back_to_policy_question():
+    result = nodes.parse_rewrite('{"intent": "small_talk", "rewritten_query": "x"}', "the question")
+    assert result.intent == "policy_question"
+    assert result.rewritten_query == "the question"
+
+
+def test_parse_rewrite_empty_query_keeps_original_wording():
+    result = nodes.parse_rewrite('{"intent": "policy_question", "rewritten_query": "  "}', "the question")
+    assert result.rewritten_query == "the question"
+
+
+def test_route_after_rewrite_follows_intent():
+    assert nodes.route_after_rewrite({"intent": "policy_question"}) == "retrieve"
+    assert nodes.route_after_rewrite({"intent": "greeting"}) == "handle_greeting"
+    assert nodes.route_after_rewrite({"intent": "out_of_scope"}) == "handle_out_of_scope"
+    assert nodes.route_after_rewrite({"intent": "clarification"}) == "handle_clarification"
+    assert nodes.route_after_rewrite({}) == "retrieve"  # no intent -> search, never send away
+
+
+def test_rewrite_query_shortcut_skips_the_llm():
+    llm = FakeLLM([])
+
+    result = nodes.rewrite_query(initial_state("thanks"), llm=llm)
+
+    assert result == {"intent": "greeting", "rewritten_query": "thanks"}
+    assert llm.call_count == 0
+
+
+def test_rewrite_query_uses_llm_intent_and_query():
+    llm = FakeLLM([rewrite_reply("poem about cats", intent="out_of_scope")])
+
+    result = nodes.rewrite_query(initial_state("write me a poem about cats"), llm=llm)
+
+    assert result == {"intent": "out_of_scope", "rewritten_query": "poem about cats"}
+    assert "When in doubt" in llm.received_messages[0][0].content  # the system prompt
+
+
+def test_graph_llm_classified_off_topic_question_skips_retrieval(tmp_path):
+    store = _build_test_store(tmp_path)
+    llm = FakeLLM([rewrite_reply("prime minister of India", intent="out_of_scope")])
+    app = build_graph(store, llm=llm)
+
+    result = app.invoke(initial_state("who is the prime minister of India"))
+
+    assert "specialized in company HR and IT policies" in result["answer"]
+    assert result["intent"] == "out_of_scope"
+    assert result["documents"] == []
+    assert llm.call_count == 1  # just the rewrite/intent call

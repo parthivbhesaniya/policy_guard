@@ -40,7 +40,8 @@ def stage_label(node: str, update: dict, attempts: int) -> str | None:
     nothing worth showing (e.g. the step straight to a fixed "cannot answer" reply).
     """
     if node == "rewrite_query":
-        return "Searching policy documents..."
+        # Greetings, off-topic and vague messages go straight to a reply, with no search.
+        return "Searching policy documents..." if update.get("intent") == "policy_question" else None
     if node == "retrieve":
         return "Checking which excerpts are relevant..."
     if node == "grade_documents":

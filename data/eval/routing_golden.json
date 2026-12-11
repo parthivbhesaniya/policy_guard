@@ -1,0 +1,50 @@
+[
+  {"id": "greet-how-are-you", "message": "hello there, how are you doing today?", "expected_intent": "greeting"},
+  {"id": "greet-thanks-long", "message": "thanks a lot, that was really helpful", "expected_intent": "greeting"},
+  {"id": "greet-who-are-you", "message": "who are you and what can you help me with?", "expected_intent": "greeting"},
+  {"id": "greet-bye", "message": "ok bye, have a nice day", "expected_intent": "greeting"},
+
+  {"id": "oos-prime-minister", "message": "who is the prime minister of India", "expected_intent": "out_of_scope"},
+  {"id": "oos-poem", "message": "write me a poem about cats", "expected_intent": "out_of_scope"},
+  {"id": "oos-cake", "message": "how do I bake a chocolate cake", "expected_intent": "out_of_scope"},
+  {"id": "oos-weather", "message": "what's the weather like in Delhi today", "expected_intent": "out_of_scope"},
+  {"id": "oos-python-error", "message": "can you fix this python error: IndexError list index out of range", "expected_intent": "out_of_scope"},
+  {"id": "oos-cricket", "message": "who won the last cricket world cup", "expected_intent": "out_of_scope"},
+  {"id": "oos-quantum", "message": "explain quantum computing in simple terms", "expected_intent": "out_of_scope"},
+  {"id": "oos-movie-recommendation", "message": "recommend a good movie for the weekend", "expected_intent": "out_of_scope"},
+
+  {"id": "vague-everything", "message": "tell me everything", "expected_intent": "clarification"},
+  {"id": "vague-rules", "message": "what are the rules", "expected_intent": "clarification"},
+  {"id": "vague-question-about-policies", "message": "I have a question about the policies", "expected_intent": "clarification"},
+  {"id": "vague-all-policies", "message": "what are all the policies I should know about", "expected_intent": "clarification"},
+  {"id": "vague-info", "message": "info please", "expected_intent": "clarification"},
+
+  {"id": "pq-movie-in-office", "message": "can I watch a movie during office hours", "expected_intent": "policy_question", "note": "mentions 'movie' but is about office conduct"},
+  {"id": "pq-calculate-encashment", "message": "how do I calculate my leave encashment", "expected_intent": "policy_question", "note": "mentions 'calculate'"},
+  {"id": "pq-music-at-desk", "message": "can I play music at my desk", "expected_intent": "policy_question"},
+  {"id": "pq-greeting-plus-question", "message": "hey, how many sick days do I get", "expected_intent": "policy_question", "note": "greeting word, but asks a real question"},
+  {"id": "pq-thanks-plus-question", "message": "thanks! also, how many casual leaves do I get?", "expected_intent": "policy_question", "note": "thanks, but asks a real question"},
+  {"id": "pq-travel-advance", "message": "who approves my travel advance", "expected_intent": "policy_question"},
+  {"id": "pq-dog-in-office", "message": "can I bring my dog to the office", "expected_intent": "policy_question", "note": "the documents don't cover it, but it is a workplace policy question"},
+  {"id": "pq-work-visa", "message": "does NHSRC sponsor work visas", "expected_intent": "policy_question", "note": "not covered by the documents, still a policy question"},
+  {"id": "pq-math-earned-leave", "message": "what's the math behind earned leave accrual", "expected_intent": "policy_question", "note": "mentions 'math'"},
+  {"id": "pq-gym", "message": "is there a gym membership reimbursement", "expected_intent": "policy_question"},
+  {"id": "pq-laptop-broke", "message": "my laptop broke, who do I contact", "expected_intent": "policy_question"},
+  {"id": "pq-resign-probation", "message": "what happens if I resign during probation", "expected_intent": "policy_question"},
+  {"id": "pq-maternity", "message": "how long is maternity leave", "expected_intent": "policy_question"},
+
+  {
+    "id": "history-follow-up-interns",
+    "message": "does this apply to interns?",
+    "history": [{"question": "how many earned leaves do consultants get per year", "answer": "Consultants get 30 days of earned leave per year."}],
+    "expected_intent": "policy_question",
+    "note": "only makes sense with the conversation"
+  },
+  {
+    "id": "history-off-topic-after-policy",
+    "message": "cool. who won the football world cup in 2022?",
+    "history": [{"question": "how long is the probation period", "answer": "The probation period is 3 months."}],
+    "expected_intent": "out_of_scope",
+    "note": "off-topic even after a policy conversation"
+  }
+]
