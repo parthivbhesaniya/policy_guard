@@ -28,6 +28,8 @@ evaluation suite to measure all of it.
 - [Testing](#testing)
 - [Observability (LangSmith)](#observability-langsmith)
 - [Evaluation & results](#evaluation--results)
+- [Recent updates](#recent-updates)
+- [Known limitations](#known-limitations)
 - [Engineering highlights](#engineering-highlights)
 
 ## Why this project exists
@@ -73,8 +75,9 @@ LangGraph `StateGraph`:
 - **Hybrid retrieval.** Dense (Chroma) and BM25 keyword search are fused with Reciprocal Rank
   Fusion, then reranked by Cohere, so an exact keyword match doesn't lose to a
   similar-but-wrong chunk.
-- **Corrective RAG grading.** An LLM filters retrieved sections down to the relevant ones; if
-  none survive, the answer is "I don't have enough information" rather than a guess.
+- **Corrective RAG grading.** An LLM filters retrieved sections down to the relevant ones. If
+  none survive, the graph searches once more with different wording; if that finds nothing
+  relevant either, the answer is "I don't have enough information" rather than a guess.
 - **Validated citations.** Every claim must carry a `[source: doc_id, section]` tag, and each
   citation is checked against the retrieved context — a citation to unretrieved content counts
   as a grounding failure.
@@ -92,7 +95,7 @@ LangGraph `StateGraph`:
   is scored by a three-stage **DeepEval** suite judged by a larger model than the generator,
   plus judge-free checks of citations and refusals — see [Evaluation & results](#evaluation--results).
 - **Fully dependency-injected.** LLM, retriever, reranker, and checkpointer are all swappable,
-  so all 168 tests run against fakes in ~20 seconds with no API calls.
+  so all 168 tests run against fakes in ~30 seconds, with no LLM calls.
 
 ## Tech stack
 
@@ -174,7 +177,7 @@ python -m policyguard.ingestion.ingest --input data/policies --persist-dir ./chr
 
 ```bash
 # Ask through the full graph (hybrid retrieval, grading, hallucination check)
-python -m policyguard.orchestration.ask "how many carryover leave days am I allowed"
+python -m policyguard.orchestration.ask "how much notice do I need to give to resign"
 python -m policyguard.orchestration.ask "..." --no-rerank   # skip Cohere, no key needed
 python -m policyguard.orchestration.ask                     # interactive mode, remembers follow-ups
 
@@ -328,8 +331,11 @@ pytest
 ```
 
 Both run on every push via [GitHub Actions](.github/workflows/ci.yml). `pytest` collects only
-`tests/`: 168 tests, ~20 seconds, zero live API calls (LangSmith tracing is forced off in
-`tests/conftest.py`). The DeepEval suite in `evals/` runs separately.
+`tests/`: 168 tests, ~30 seconds, no LLM or reranker calls (LangSmith tracing is forced off in
+`tests/conftest.py`). The DeepEval suite in `evals/` runs separately. One exception: if your
+`.env` sets `HUGGINGFACE_API_KEY`, the tests that build a temporary Chroma store embed text
+through the HuggingFace API, so they need network access and slow down when that API does (CI
+has no key and uses Chroma's local embedder).
 
 | File | Tests | Covers |
 | --- | --- | --- |
@@ -403,7 +409,7 @@ What the failures mean:
 Stage 3 also runs two judge-free checks. Each answerable question must cite its golden section
 and nothing outside the retrieved context. Each of the 12 unanswerable questions must be declined
 with no citations. These checks were added after the 2026-10-02 run, so they aren't in the table
-yet.
+above. Latest refusal check (2026-12-11, after the second-search change): **12 / 12** declined.
 
 **Intent routing** ([test_routing.py](evals/test_routing.py), judge-free) runs 32 labelled
 messages from [routing_golden.json](data/eval/routing_golden.json) (greetings, off-topic, vague,
@@ -435,6 +441,38 @@ daily quota runs out, so the rest can be resumed with `-k`. On the free tier (20
 the full suite takes a few days. Stage 2 fails loudly if re-ingestion changes the pinned ideal
 context.
 
+## Recent updates
+
+December 2026, five changes to the LangGraph flow, each measured before it was merged:
+
+| Change | What it does | How it was checked |
+| --- | --- | --- |
+| Strict verifier | Grader and verifier reply in JSON checked with Pydantic; a verifier reply that can't be parsed now counts as a failure (it used to count as a pass) | Unit tests for garbled, truncated and self-contradicting replies |
+| Retries with feedback | The verifier's unsupported claims and any bad citations are fed back into `generate`, which revises its draft instead of re-running the same prompt | Unit tests that the feedback reaches the retry prompt |
+| Only checked answers shown | Nodes no longer stream tokens; the UI and `/ask/stream` show progress steps and then only the verified answer, so a rejected draft is never displayed | Real graph with a rejected first draft: the draft appears in no event |
+| Second search before giving up | When grading keeps nothing, `requery` searches once more with different wording; grading and the answer still use the user's question | Stage 3: 12 / 12 unanswerable still declined, sampled answerable questions still pass |
+| LLM intent routing | The rewrite call also decides greeting / off-topic / vague / policy question, replacing brittle keyword regexes | Routing eval: 32 / 32 vs 17 / 32 for the old regexes; all 37 answerable golden questions still reach the search |
+
+The second search rarely fires on the current corpus: hybrid search plus reranking already copes
+with most differences in wording. It's kept as a safety net, since it only costs anything when a
+search has failed.
+
+## Known limitations
+
+- **Rules that differ by staff group can cause a refusal.** *"How many carryover leave days am
+  I allowed?"* retrieves both the consultants' Leave Accumulation rule and the assistant-level
+  Sick Leave rule. The answer prompt only allows a fully cited answer or a refusal, so
+  `gpt-oss-20b` refuses (3 / 3 runs), although either excerpt alone gets answered. Loosening the
+  prompt fixed this but made the model invent answers to unanswerable questions (e.g. *"NHSRC
+  does not sponsor work visas"*, inferred from a travel excerpt), so the change was not merged.
+  Next step: test a stronger answer model.
+- **Some policy text appears in two chunks.** The PDF chunker merged a leave paragraph into
+  `Benefits › Laptop Reimbursement`, so *"two Restricted Holidays"* exists there and in
+  `Office Procedure › Timings`. Answers are correct but may cite the less obvious section.
+- **The free Groq tier limits evaluation.** At 200K tokens per day per model, a full judged run
+  of the suite takes several days, so recent changes were checked with judge-free runs and small
+  judged samples.
+
 ## Engineering highlights
 
 Lessons from running the system against a live LLM:
@@ -465,3 +503,13 @@ Lessons from running the system against a live LLM:
   regression test.
 - **Judge false negatives are recorded, not tuned away.** Two stage-2 failures came from the
   judge misreading answers; they're documented rather than "fixed" by bending the eval.
+- **The verifier failed open.** It only looked for the word `NOT_GROUNDED`, so a garbled or
+  truncated reply counted as a pass. It now replies in JSON and anything unreadable counts as
+  a failure. The grader deliberately still fails open (keeps every excerpt), because it is only
+  a filter and the verifier is the safety check.
+- **Users could read rejected drafts.** Tokens were streamed before verification, and a retry's
+  tokens were appended to the rejected draft. Answers are now shown only after they pass.
+- **A "search" bug that wasn't.** The carryover refusal looked like a retrieval gap. Controlled
+  runs showed the right excerpt was retrieved and kept every time; the refusal came from two
+  excerpts with different rules for different staff groups (see
+  [Known limitations](#known-limitations)).
